@@ -193,6 +193,7 @@ func Run(ctx context.Context, cfg Config, rep Reporter) (res *Result, finalErr e
 			featureProgressiveUPnPV1,
 			featureTransferCompletionV1,
 			featureAuthenticatedSignalingV1,
+			featureTransferRecoveryV1,
 		},
 	}
 	if cfg.Loopback {
@@ -361,7 +362,20 @@ func transferEstablishedQUICSession(
 	}
 	reporter.Logf("noise handshake SAS %s", sas)
 	reporter.Stage(StageNoise, StageStateDone, fmt.Sprintf("confirm SAS %s", sas))
+	return transferWithRelayRecovery(ctx, cfg, reporter, conn, mbox, peer, code, fileKey, stats)
+}
 
+// transferEncryptedFileSession transfers and verifies one file over an authenticated carrier.
+func transferEncryptedFileSession(
+	ctx context.Context,
+	cfg Config,
+	reporter Reporter,
+	conn *quic.Conn,
+	peer rendezvous.SelfInfo,
+	code string,
+	fileKey []byte,
+	stats *transferStats,
+) (*Result, error) {
 	res := &Result{
 		Code:      code,
 		Peer:      peer,
@@ -379,8 +393,7 @@ func transferEstablishedQUICSession(
 		reporter.Stage(StageTransfer, StageStateRunning, "streaming file")
 		sum, size, err := sendFileEncrypted(ctx, conn, cfg.FilePath, fileKey, cfg.IdleTimeout, reporter)
 		if err != nil {
-			reporter.Stage(StageTransfer, StageStateError, err.Error())
-			return nil, err
+			return nil, &fileTransferError{err: err}
 		}
 		res.FilePath = cfg.FilePath
 		res.FileSize = size
@@ -392,8 +405,7 @@ func transferEstablishedQUICSession(
 		reporter.Stage(StageTransfer, StageStateRunning, "receiving file")
 		path, sum, size, err := receiveFile(ctx, conn, fileKey, cfg.DownloadDir, cfg.IdleTimeout, reporter)
 		if err != nil {
-			reporter.Stage(StageTransfer, StageStateError, err.Error())
-			return nil, err
+			return nil, &fileTransferError{err: err}
 		}
 		res.FilePath = path
 		res.FileSize = size
@@ -404,7 +416,6 @@ func transferEstablishedQUICSession(
 	}
 
 	if err := finishTransferSession(ctx, cfg, peer, conn, code, fileKey, transferDigest, res.FileSize, reporter); err != nil {
-		reporter.Stage(StageTransfer, StageStateError, err.Error())
 		return nil, err
 	}
 	reporter.Logf("transfer complete")

@@ -57,6 +57,14 @@ operator performing an offline exhaustive search. Treat each code as a
 single-use credential and share it through a separate trusted channel. Older
 releases are incompatible with this format, so upgrade both sides together.
 
+If a direct connection drops while the file is streaming, current clients
+automatically coordinate one restart through the encrypted relay. The file
+starts again from zero, incomplete downloads are removed, and existing files
+are preserved. Both clients must support this recovery protocol. Recovery
+setup waits up to `--timeout` (90 seconds by default); a peer that remains
+asleep or offline, or cannot reach the relay, can still cause it to fail.
+Storage, authentication, integrity, and final-receipt failures are not retried.
+
 The terminal emulator, rather than Wormzy, controls the font. Fira Code and
 Source Code Pro are good monospaced choices, but the generated alphabet does
 not depend on a slashed zero or other font-specific glyphs.

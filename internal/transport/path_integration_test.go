@@ -22,10 +22,25 @@ type pathTransferResult struct {
 // TestICEQUICTransferLoopback exercises ICE, QUIC, PAKE confirmation, Noise,
 // encrypted file transfer, integrity verification, and completion receipts.
 func TestICEQUICTransferLoopback(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	testICEQUICTransferLoopback(t, 128, 20*time.Second)
+}
+
+// TestICEQUICTransferLoopback_Large exercises sustained traffic beyond the ICE packet buffer size.
+func TestICEQUICTransferLoopback_Large(t *testing.T) {
+	testICEQUICTransferLoopback(t, 2*1024*1024, 45*time.Second)
+}
+
+// testICEQUICTransferLoopback verifies an authenticated transfer of the requested payload size.
+func testICEQUICTransferLoopback(t *testing.T, repetitions int, timeout time.Duration) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	srcData, srcPath, recvDir := preparePathTransferFiles(t, "ice.bin")
+	_, srcPath, recvDir := preparePathTransferFiles(t, "ice.bin")
+	srcData := bytes.Repeat([]byte("wormzy-path-integration\n"), repetitions)
+	if err := os.WriteFile(srcPath, srcData, 0o600); err != nil {
+		t.Fatalf("write ICE payload: %v", err)
+	}
 	toReceiver := make(chan mailboxMessage, 8)
 	toSender := make(chan mailboxMessage, 8)
 	mailboxes := map[string]mailbox{

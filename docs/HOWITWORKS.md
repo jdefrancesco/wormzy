@@ -22,6 +22,34 @@ This document is the explanation that is sort of *"just beyond TLDR"*
 
    On top of QUIC, both sides first complete a bounded challenge-response proving possession of the CPace key. This prevents an unrelated QUIC racer from being selected and then stalling the Noise or file stream. Wormzy then runs Noise NN and derives the XChaCha20-Poly1305 file key from the PAKE key and Noise transcript. Stream setup uses caller cancellation and deadlines. The sender streams the file via a QUIC uni-stream, appends a metadata trailer (size, chunk size, BLAKE3 digest), and the receiver verifies bytes before writing to disk. Current peers then exchange a bounded, file-key-authenticated completion receipt bound to the pairing code, file size, and digest before either side reports success. Only the protocol role and MAC travel on this control stream, so a custom relay cannot read the raw digest. Wormzy fails closed with upgrade guidance when a peer lacks this protocol; it never treats an unauthenticated QUIC close as proof of receipt.
 
+### Recovery after an established direct path fails
+
+Clients advertise `transfer-recovery-v1` in their authenticated metadata. If
+both support it, they watch the mailbox during the first direct file stream.
+An ICE pair loss, connection reset, or network timeout can trigger one relay
+restart. The peer's readiness message is bounded and authenticated with the
+current Noise-derived file key, binding it to the pairing code, role, and
+specific transfer attempt. A valid peer request cancels the original stream
+even if that peer's direct packets no longer arrive. The failed receive call
+removes its incomplete destination before acknowledging readiness.
+
+Both peers then use a domain-separated key derived from the interrupted file
+key for a distinct relay registration and peer confirmation. A fresh Noise
+handshake derives a new file-encryption key and SAS. The whole file restarts
+from byte zero, using normal collision-safe naming, BLAKE3 verification, and
+authenticated completion. Final telemetry records the relay as the transport
+and adds `transfer-recovery=relay` to the direct summary. The direct outcome
+still describes the original connection establishment.
+
+Agreement, relay setup, and the new Noise handshake share the configured
+handshake timeout (`--timeout`, normally 90 seconds). The restarted stream uses
+the normal idle timeout and caller cancellation. There is no second restart,
+no partial-file resume, and no retry of storage, authentication, integrity, or
+final-receipt failures. A failed receipt may follow an already verified file,
+so retrying it could create an ambiguous duplicate. Older peers retain the
+existing transfer behavior and receive upgrade guidance on eligible direct
+failures. Existing v2 mailbox and relay servers need no protocol changes.
+
 ## Configuration Points
 
 - `--relay` (or `WORMZY_RELAY[_URL]`) selects an HTTPS mailbox. Direct Redis is
