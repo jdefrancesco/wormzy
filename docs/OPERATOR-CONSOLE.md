@@ -17,6 +17,8 @@ WORMZY_METRICS_REDIS='rediss://user:password@redis.example:6379' ./bin/dashboard
 
 The console also accepts `-redis`, `-prefix`, and `-refresh` flags. Redis credentials are the authorization boundary for operator actions. Do not expose the Redis service publicly, embed its URL in source control, or share an operator terminal with untrusted users.
 
+All dashboard panels share a width of up to 100 terminal columns, including their borders. They shrink with the terminal and wrap long content so status, telemetry, session lists, controls, help, and errors stay aligned.
+
 ## Server telemetry
 
 The mailbox publishes telemetry automatically through its configured `WORMZY_MAILBOX_REDIS` connection. The relay uses the first configured value from:

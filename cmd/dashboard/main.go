@@ -12,6 +12,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/jdefrancesco/wormzy/internal/buildinfo"
 	"github.com/jdefrancesco/wormzy/internal/transport"
@@ -210,38 +211,62 @@ func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// View renders the console with a shared panel width for the current terminal.
 func (m dashboardModel) View() string {
+	// Leave room for a wide glyph as well as padding and borders.
+	if m.width > 0 && m.width < bubbleBoxStyle.GetHorizontalFrameSize()+2 {
+		return ansi.Hardwrap("Widen the terminal to view the dashboard.", m.width, true)
+	}
+	panelWidth := dashboardPanelWidth(m.width)
 	var b strings.Builder
 	b.WriteString(headerStyle.Render("wormzy operator console"))
 	b.WriteString("\n")
 
 	switch {
 	case m.metrics == nil && m.err != nil:
-		b.WriteString(renderErrorPanel(m.err))
+		b.WriteString(renderErrorPanel(m.err, panelWidth))
 	case m.metrics == nil && m.loading:
 		b.WriteString(subtleStyle.Render("Collecting metrics from Redis…"))
 	case m.metrics == nil:
 		b.WriteString(subtleStyle.Render("No data yet. Press r to retry."))
 	default:
 		if m.showHelp {
-			b.WriteString(renderHelp())
+			b.WriteString(renderHelp(panelWidth))
 		} else {
-			b.WriteString(renderServicePanel(m.metrics))
+			b.WriteString(renderServicePanel(m.metrics, panelWidth))
 			b.WriteString("\n\n")
-			b.WriteString(renderSummary(m.metrics, m.loading, m.verbose))
+			b.WriteString(renderSummary(m.metrics, m.loading, m.verbose, panelWidth))
 			b.WriteString("\n\n")
-			b.WriteString(renderSessionPanels(m.metrics, m.verbose, m.selectedSession))
+			b.WriteString(renderSessionPanels(m.metrics, m.verbose, m.selectedSession, panelWidth))
 			b.WriteString("\n\n")
-			b.WriteString(renderControlPanel(m.metrics, m.pending, m.controlBusy, m.notice, m.selectedSession))
+			b.WriteString(renderControlPanel(m.metrics, m.pending, m.controlBusy, m.notice, m.selectedSession, panelWidth))
 			if m.err != nil {
 				b.WriteString("\n\n")
-				b.WriteString(renderErrorPanel(m.err))
+				b.WriteString(renderErrorPanel(m.err, panelWidth))
 			}
 			b.WriteString("\n\n")
 			b.WriteString(renderFooter(m.metrics.Generated, m.loading, m.verbose))
 		}
 	}
 	return b.String()
+}
+
+// dashboardPanelWidth caps the outer panel width while fitting smaller terminals.
+func dashboardPanelWidth(terminalWidth int) int {
+	const defaultWidth = 100
+	if terminalWidth <= 0 || terminalWidth > defaultWidth {
+		return defaultWidth
+	}
+	return terminalWidth
+}
+
+// renderDashboardPanel wraps and pads content inside a panel of the given outer width.
+func renderDashboardPanel(style lipgloss.Style, body string, width int) string {
+	contentWidth := width - style.GetHorizontalFrameSize()
+	// Keep wide glyphs and long tokens within the content area before adding borders.
+	body = ansi.Hardwrap(ansi.Wrap(body, contentWidth, ""), contentWidth, true)
+	// Lip Gloss includes padding in Width, but adds the border outside it.
+	return style.Width(width - style.GetHorizontalBorderSize()).Render(body)
 }
 
 type metricsMsg struct {
@@ -307,7 +332,8 @@ func executeControlCmd(mc *transport.MetricsCollector, action controlAction) tea
 	}
 }
 
-func renderServicePanel(metrics *transport.RelayMetrics) string {
+// renderServicePanel displays mailbox and relay process telemetry.
+func renderServicePanel(metrics *transport.RelayMetrics, width int) string {
 	intake := successStyle.Render("ACCEPTING")
 	if metrics.Control.Draining {
 		intake = warningStyle.Render("DRAINING")
@@ -364,10 +390,11 @@ func renderServicePanel(metrics *transport.RelayMetrics) string {
 			lines = append(lines, "         last error: "+errorStyle.Render(truncateMiddle(safeTerminalText(service.LastError), 96)))
 		}
 	}
-	return bubbleBoxStyle.Render(strings.Join(lines, "\n"))
+	return renderDashboardPanel(bubbleBoxStyle, strings.Join(lines, "\n"), width)
 }
 
-func renderSummary(metrics *transport.RelayMetrics, loading bool, verbose bool) string {
+// renderSummary displays transfer totals and the current P2P success rate.
+func renderSummary(metrics *transport.RelayMetrics, loading bool, verbose bool, width int) string {
 	var lines []string
 
 	// Calculate P2P success rate
@@ -425,7 +452,7 @@ func renderSummary(metrics *transport.RelayMetrics, loading bool, verbose bool) 
 		lines = append(lines, warningStyle.Render("Refreshing…"))
 	}
 
-	return bubbleBoxStyle.Render(strings.Join(lines, "\n"))
+	return renderDashboardPanel(bubbleBoxStyle, strings.Join(lines, "\n"), width)
 }
 
 func renderP2PIndicator(rate float64, total int) string {
@@ -464,14 +491,16 @@ func renderP2PIndicator(rate float64, total int) string {
 		subtleStyle.Render(fmt.Sprintf("(%s)", label)))
 }
 
-func renderSessionPanels(metrics *transport.RelayMetrics, verbose bool, selected int) string {
-	active := renderSessionList("Live / unresolved sessions", metrics.Active, metrics.Generated, true, verbose, selected)
-	recent := renderSessionList("Recent activity", metrics.Recent, metrics.Generated, false, verbose, -1)
-	debug := renderDebugPanel(metrics, verbose)
+// renderSessionPanels stacks session lists and diagnostic counters at the same width.
+func renderSessionPanels(metrics *transport.RelayMetrics, verbose bool, selected int, width int) string {
+	active := renderSessionList("Live / unresolved sessions", metrics.Active, metrics.Generated, true, verbose, selected, width)
+	recent := renderSessionList("Recent activity", metrics.Recent, metrics.Generated, false, verbose, -1, width)
+	debug := renderDebugPanel(metrics, verbose, width)
 	return lipgloss.JoinVertical(lipgloss.Left, active, recent, debug)
 }
 
-func renderSessionList(title string, sessions []transport.SessionSnapshot, ref time.Time, showTTL bool, verbose bool, selected int) string {
+// renderSessionList displays session rows and marks the selected operator target.
+func renderSessionList(title string, sessions []transport.SessionSnapshot, ref time.Time, showTTL bool, verbose bool, selected int, width int) string {
 	var rows []string
 	if verbose {
 		rows = []string{
@@ -497,10 +526,11 @@ func renderSessionList(title string, sessions []transport.SessionSnapshot, ref t
 		}
 	}
 	body := titleStyle.Render(title) + "\n" + strings.Join(rows, "\n")
-	return bubbleBoxStyle.Render(body)
+	return renderDashboardPanel(bubbleBoxStyle, body, width)
 }
 
-func renderControlPanel(metrics *transport.RelayMetrics, pending *controlAction, busy bool, notice string, selected int) string {
+// renderControlPanel displays intake state, controls, and action confirmations.
+func renderControlPanel(metrics *transport.RelayMetrics, pending *controlAction, busy bool, notice string, selected int, width int) string {
 	intake := successStyle.Render("accepting new sessions")
 	if metrics.Control.Draining {
 		intake = warningStyle.Render("draining new sessions")
@@ -532,7 +562,7 @@ func renderControlPanel(metrics *transport.RelayMetrics, pending *controlAction,
 	} else if notice != "" {
 		lines = append(lines, subtleStyle.Render(safeTerminalText(notice)))
 	}
-	return bubbleBoxStyle.Render(strings.Join(lines, "\n"))
+	return renderDashboardPanel(bubbleBoxStyle, strings.Join(lines, "\n"), width)
 }
 
 func columnLabel(showTTL bool) string {
@@ -573,7 +603,8 @@ func renderSessionRow(sess transport.SessionSnapshot, ref time.Time, showTTL boo
 	)
 }
 
-func renderDebugPanel(metrics *transport.RelayMetrics, verbose bool) string {
+// renderDebugPanel displays candidate outcomes and recent transfer failures.
+func renderDebugPanel(metrics *transport.RelayMetrics, verbose bool, width int) string {
 	lines := []string{
 		titleStyle.Render("🔍 Debug Information"),
 		"",
@@ -631,7 +662,7 @@ func renderDebugPanel(metrics *transport.RelayMetrics, verbose bool) string {
 	}
 
 	body := strings.Join(lines, "\n")
-	return bubbleBoxStyle.Render(body)
+	return renderDashboardPanel(bubbleBoxStyle, body, width)
 }
 
 func summarizeCountMap(counts map[string]int, limit int) string {
@@ -732,8 +763,9 @@ func sessionTrailing(sess transport.SessionSnapshot, ref time.Time, showTTL bool
 	return ref.Sub(sess.UpdatedAt)
 }
 
-func renderErrorPanel(err error) string {
-	return errorBoxStyle.Render(errorStyle.Render("Relay metrics error") + "\n" + safeTerminalText(err.Error()))
+// renderErrorPanel displays a sanitized metrics error inside the shared panel width.
+func renderErrorPanel(err error, width int) string {
+	return renderDashboardPanel(errorBoxStyle, errorStyle.Render("Relay metrics error")+"\n"+safeTerminalText(err.Error()), width)
 }
 
 func safeTerminalText(value string) string {
@@ -758,7 +790,8 @@ func renderFooter(updated time.Time, loading bool, verbose bool) string {
 	return subtleStyle.Render(status)
 }
 
-func renderHelp() string {
+// renderHelp displays operator shortcuts and guidance within the shared panel width.
+func renderHelp(width int) string {
 	help := []string{
 		headerStyle.Render("wormzy operator console - help"),
 		"",
@@ -814,7 +847,7 @@ func renderHelp() string {
 		"",
 		subtleStyle.Render("Press h or ? to return to dashboard"),
 	}
-	return bubbleBoxStyle.Render(strings.Join(help, "\n"))
+	return renderDashboardPanel(bubbleBoxStyle, strings.Join(help, "\n"), width)
 }
 
 func summaryValue(v int) string {

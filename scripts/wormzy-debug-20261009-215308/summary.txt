@@ -1,0 +1,52 @@
+==== Wormzy Debug Summary ====
+Created: Fri Oct  9 21:55:54 EDT 2026
+
+---- STUN packets seen ----
+      11
+
+2026-10-09 21:55:51.702576 IP 192.168.1.3.51507 > 216.93.246.18.3478: UDP, length 20
+2026-10-09 21:55:51.708156 IP 192.168.1.3.60273 > 15.197.250.192.3478: UDP, length 20
+2026-10-09 21:55:51.712969 IP 192.168.1.3.50527 > 162.159.207.0.3478: UDP, length 20
+2026-10-09 21:55:51.724608 IP 162.159.207.0.3478 > 192.168.1.3.50527: UDP, length 32
+2026-10-09 21:55:51.780453 IP 192.168.1.3.57998 > 162.159.207.0.3478: UDP, length 20
+2026-10-09 21:55:51.780578 IP 192.168.1.3.63104 > 216.93.246.18.3478: UDP, length 20
+2026-10-09 21:55:51.781186 IP 192.168.1.3.60931 > 15.197.250.192.3478: UDP, length 20
+2026-10-09 21:55:51.791203 IP 162.159.207.0.3478 > 192.168.1.3.57998: UDP, length 32
+2026-10-09 21:55:51.812852 IP 15.197.250.192.3478 > 192.168.1.3.60273: UDP, length 96
+2026-10-09 21:55:51.889034 IP 15.197.250.192.3478 > 192.168.1.3.60931: UDP, length 96
+
+
+---- Unique non-STUN UDP flows ----
+9525 IP -> >
+  13 IP6 -> >
+   1  -> 
+
+---- Bidirectional pairs (likely punch success) ----
+ <-> 
+> <-> IP
+> <-> IP6
+
+---- Top destination talkers (relay hint) ----
+9538 >
+   1 
+
+---- QUIC fingerprint detection ----
+No protocol-decoded QUIC packets found via tshark.
+That can still happen when the traffic is encrypted or the dissector does not classify it.
+
+---- Heuristic QUIC-long-header hint ----
+Use in Wireshark/tshark:
+  udp && quic
+  udp && !stun
+  Statistics -> Conversations -> UDP
+
+---- Files ----
+PCAP:      wormzy-debug-20261009-215308/full.pcap
+STUN log:  wormzy-debug-20261009-215308/stun.log
+UDP log:   wormzy-debug-20261009-215308/udp.log
+QUIC txt:  wormzy-debug-20261009-215308/quic-tshark.txt
+
+---- Quick interpretation guide ----
+STUN seen + bidirectional peer UDP + QUIC packets   => likely successful NAT punch
+STUN seen + only one remote IP dominates            => likely relay fallback
+STUN seen + outbound-only peer probes               => likely NAT/firewall block
