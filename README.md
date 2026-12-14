@@ -7,8 +7,8 @@ and quality of code I wanted. Also not a huge fan of any technical debt. I manua
 
 ## Primary Features
 
-* Send file of any size peer-to-peer with zero hassle. That means no need to change NAT rules or port forwarding.
-* Communication is secure/encrypted
+* Send a file or folder of any size peer-to-peer with zero hassle. That means no need to change NAT rules or port forwarding.
+* Communication is end-to-end encrypted with a hybrid post-quantum handshake (X25519 + ML-KEM-768)
 * Utilizes QUIC for fast transfers. Blake3 is used for validating the entire, uncorrupted file was received!
 * See [HOWITWORKS.md](./docs/HOWITWORKS.md) for more detailed descriptions.
 * Both the server and client code is Open Source (AGPL-3.0) so users can audit code as they please.
@@ -23,7 +23,7 @@ and quality of code I wanted. Also not a huge fan of any technical debt. I manua
 
 ## `Wormzy` vs. `Magic Wormhole`
 
-- Built on modern primitives: QUIC, CPace PAKE, Noise NN, XChaCha20-Poly1305, BLAKE3 
+- Built on modern primitives: QUIC (TLS 1.3, X25519MLKEM768), CPace PAKE, Noise NNpsk0 + ML-KEM-768, XChaCha20-Poly1305, BLAKE3
 - Portable binary. Supports macOS/Linux/Windows. 
 - Defaults: Baked-in HTTPS mailbox endpoint, STUN list, best-effort UPnP port mapping, and optional QUIC relay fallback; Magic Wormhole typically needs a relay URL or uses the Python community relay.
 - UX: Bubble Tea TUI with headless fallback; Magic Wormhole is plain CLI.
@@ -47,15 +47,15 @@ For automation that needs to preselect a fresh generated code, run
 Hand-constructed codes may have far less entropy even when they match the
 required format.
 
-Current Wormzy-generated codes contain six uniform symbols selected from a
-30-character alphabet, providing 729 million possibilities (about 29.4 bits),
-and are grouped as `xxx-xxx`. The generator omits `0`, `1`, `i`, `l`, `o`, and
-`u` so the code stays readable even without a specialized terminal font. Input
-accepts uppercase or lowercase ASCII, and the hyphen is required. This
-deliberately favors quick one-time transcription over resistance to an endpoint
-operator performing an offline exhaustive search. Treat each code as a
-single-use credential and share it through a separate trusted channel. Older
-releases are incompatible with this format, so upgrade both sides together.
+Pairing codes look like `42-k7m-p9q`. The number is a short-lived mailbox
+slot (the *nameplate*); the six symbols after it are the password and never
+leave your machine except inside the CPace password exchange. The password has
+about 29.4 bits of entropy from a 30-character alphabet that omits `0`, `1`,
+`i`, `l`, `o`, and `u`. Typing is forgiving: any case works, and spaces can
+replace hyphens (`wormzy recv 42 k7m p9q`). A wrong guess ends the session for
+both people, so each code allows one online guess and no offline guessing.
+Treat each code as single-use and share it through a channel you trust. Codes
+from older releases (`xxx-xxx`) are refused with an upgrade message.
 
 If a direct connection drops while the file is streaming, current clients
 automatically coordinate one restart through the encrypted relay. The file
@@ -76,23 +76,43 @@ the shell cannot find `wormzy` after installation.
 On the sender:
 
 ```bash
-wormzy send ./big.bin
-# displays a newly generated pairing code
+wormzy send ./big.bin        # or: wormzy tx ./big.bin
+wormzy send ./project/       # folders arrive as a folder
+# shows a code like 42-k7m-p9q and copies it to the clipboard
 ```
 
-Wormzy transfers one file per session. Archive or compress a directory before
-sending it; the CLI rejects directory paths before starting network setup.
+Each session sends one file or one folder. Flags may go before or after the
+path. Folders keep their structure; symlinks and special files are skipped and
+listed in the logs. Pass `--no-clipboard` (or set `WORMZY_CLIPBOARD=0`) to skip
+the clipboard copy.
 
 On the receiver (on another terminal/machine):
 
 ```bash
-wormzy recv
-# prompted for the pairing code, then the file arrives
+wormzy recv                  # prompted for the code
+wormzy recv 42-k7m-p9q       # or: receive / rx / get
 ```
 
 By default the receiver saves into the current working directory. Override this with
-`wormzy recv -download-dir ~/Downloads` - `Wormzy` will create the directory if needed and
-will refuse the transfer up front if the filesystem cannot hold the advertised file size.
+`wormzy recv --download-dir ~/Downloads` (or `download_dir` in a config file).
+Wormzy creates the directory if needed and refuses the transfer up front if the
+filesystem cannot hold the advertised size.
+
+### Team setup
+
+Put shared settings in `/etc/wormzy/config` (or each person's
+`~/.config/wormzy/config`) so nobody needs flags:
+
+```ini
+relay        = https://wormzy.example.com
+relay_pin    = <base64 SHA-256 of the mailbox SPKI>
+download_dir = ~/Downloads
+```
+
+Flags override environment variables, which override config files. Unknown
+keys are errors, world-writable files are refused, and `wormzy info` shows
+which files were loaded. See
+[`docs/HOWITWORKS.md`](docs/HOWITWORKS.md#configuration-points) for every key.
 
 ## Testing
 
@@ -132,8 +152,13 @@ and `BUILD_DATE` when invoking `make build`.
 On a server with the `systemd` units installed, run `make deploy`. It builds the
 binaries, installs them to `/usr/local/bin`, reloads systemd, restarts
 `wormzy-mailbox` and `wormzy-relay`, and disables the obsolete
-`wormzy-rendezvous` service if it is present. Current clients use the bounded v2
+`wormzy-rendezvous` service if it is present. Current clients use the bounded v3
 HTTPS mailbox; do not expose the legacy TCP rendezvous service on port 9999.
+
+Protocol v3 is a one-time breaking change. Deploy the mailbox and relay first,
+then upgrade every client; mixed versions fail with an upgrade message. The
+mailbox's TLS front end should offer `X25519MLKEM768` (clients prefer it and
+fall back to `X25519`).
 
 Run the operator console anywhere that has privileged access to the production Redis instance:
 
@@ -145,28 +170,24 @@ It displays mailbox and relay heartbeats, current server load, relay bytes, unre
 
 ## Endpoint defaults
 
-The CLI ships with the official mailbox/rendezvous endpoint (`https://relay.wormzy.io`). You don’t need to set anything for basic use. To override it, pass `--relay ...` or set `WORMZY_RELAY_URL`. A config file at `$XDG_CONFIG_HOME/wormzy/relay` or `/etc/wormzy/relay` is also honored. Wormzy also tries temporary UDP UPnP port mapping by default; pass `--no-upnp` or set `WORMZY_UPNP=0` to disable it.
+The CLI ships with the official mailbox/rendezvous endpoint (`https://relay.wormzy.io`). You don’t need to set anything for basic use. To override it, pass `--relay ...`, set `WORMZY_RELAY_URL`, or add `relay = ...` to a [config file](#team-setup). Wormzy also tries temporary UDP UPnP port mapping by default; pass `--no-upnp` or set `WORMZY_UPNP=0` to disable it.
 
 Custom remote mailbox URLs must use HTTPS. Plain HTTP is accepted only for
 loopback development endpoints. Direct Redis mailbox connections are likewise
 restricted to loopback addresses or local Unix sockets for development; remote
 clients must use the HTTPS mailbox API.
 
-The pairing secret is generated locally; current clients send the mailbox an
-opaque, deterministic session identifier instead of the raw code, plus a
-per-role capability proof. That identifier hides the code from casual
-inspection, but it also lets anyone who obtains the identifier test pairing-
-code guesses offline. The compact generated code is intended for a short-lived,
-single-transfer session; its roughly 29.4-bit space is practical for a mailbox
-operator to exhaust and therefore does not make a malicious custom mailbox
-harmless. File contents remain end-to-end encrypted during an ordinary direct
-or relayed transfer. A custom mailbox or relay can still
-observe connection metadata (such as IP addresses, timing, and transfer
-activity), delay or suppress traffic, or deny service; a mailbox that obtains
-the deterministic identifier can additionally try to recover weak codes for
-an active impersonation attempt. Only configure an endpoint whose operator you
-trust with that access, and use a fresh Wormzy-generated code for every
-transfer.
+The pairing code is generated locally. The mailbox receives only an opaque
+identifier derived from the nameplate, plus a per-role capability proof; the
+password never reaches it. Nothing the mailbox or relay stores or forwards lets
+it test password guesses offline, so even a malicious operator gets one online
+guess per session, and that guess ends the session visibly. File contents stay
+end-to-end encrypted over direct and relayed paths. A custom mailbox or relay
+can still observe connection metadata (such as IP addresses, timing, and
+transfer size), delay or suppress traffic, or deny service. Only configure an
+endpoint whose operator you trust with that access, and use a fresh
+Wormzy-generated code for every transfer (`wormzy code` when automation needs
+one in advance).
 
 For a custom HTTPS mailbox, `--relay-pin` can add a certificate public-key
 pin. Its value is standard padded base64 of

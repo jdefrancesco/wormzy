@@ -16,6 +16,11 @@ const (
 	maxMailboxMessageTypeLength = 64
 )
 
+// mailbox is the rendezvous channel two peers share for one pairing code.
+// Claim binds this client to a session (the sender creates it, the receiver
+// joins it); StoreSelf and WaitPeer exchange candidate metadata; Send and
+// Receive pass typed protocol messages to the opposite role. The mailbox is
+// untrusted: everything that matters after PAKE is authenticated end to end.
 type mailbox interface {
 	Claim(ctx context.Context, requested string) (string, error)
 	StoreSelf(ctx context.Context, info rendezvous.SelfInfo) error
@@ -26,11 +31,17 @@ type mailbox interface {
 	Close() error
 }
 
+// mailboxMessage is the envelope for one protocol message. Type selects the
+// protocol phase (for example "pake1" or an ICE batch) and Body is decoded by
+// that phase's handler.
 type mailboxMessage struct {
 	Type string          `json:"type"`
 	Body json.RawMessage `json:"body,omitempty"`
 }
 
+// protocolMailbox wraps a mailbox so each protocol phase can wait for its
+// own message types. Messages that arrive early for a later phase are held
+// in a small bounded queue instead of being dropped.
 type protocolMailbox struct {
 	mailbox
 	receiveMu sync.Mutex

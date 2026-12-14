@@ -19,12 +19,15 @@ const (
 	maxPendingMailboxBytesPerSession = 256 << 10
 	defaultMaxActiveMailboxSessions  = 2048
 	defaultMaxMailboxSessionLifetime = 12 * time.Hour
-	mailboxV2StorePrefix             = "wormzy:v2"
+	// mailboxStoreVersion separates Redis keys by wire-protocol generation
+	// so sessions from incompatible clients never share state.
+	mailboxStoreVersion = "v3"
+	mailboxStorePrefix  = defaultMetricsPrefix + ":" + mailboxStoreVersion
 )
 
 var (
 	errSessionNotFound  = errors.New("session not found")
-	errSenderInUse      = errors.New("sender already registered for pairing code")
+	errNameplateInUse   = errors.New("nameplate already in use")
 	errReceiverInUse    = errors.New("receiver already registered for pairing code")
 	errSenderMissing    = errors.New("sender not registered yet")
 	errReceiverMissing  = errors.New("receiver not registered yet")
@@ -34,6 +37,11 @@ var (
 	errMailboxBytesFull = errors.New("mailbox pending-byte limit exceeded")
 	errMailboxCapacity  = errors.New("mailbox active-session capacity reached")
 
+	// mailboxSessionCreateScript atomically creates a session if the active
+	// set has room. The active set is a sorted set scored by expiry (ms), so
+	// expired entries are pruned before counting. Returns 1 when created,
+	// 0 at capacity, 2 if the key already exists, 3 if the lifetime cap has
+	// already passed. Redis TIME is the clock, so server skew does not matter.
 	mailboxSessionCreateScript = redis.NewScript(`
 if redis.call("EXISTS", KEYS[1]) == 1 then
   return 2
@@ -57,6 +65,9 @@ redis.call("ZADD", KEYS[2], expires_ms, ARGV[4])
 return 1
 `)
 
+	// mailboxSessionDeleteIfValueScript deletes a session only if it still
+	// holds the expected value, so a cleanup never removes a newer session
+	// that has since reused the key.
 	mailboxSessionDeleteIfValueScript = redis.NewScript(`
 if redis.call("GET", KEYS[1]) ~= ARGV[1] then
   return 0
@@ -67,6 +78,10 @@ return 1
 `)
 )
 
+// sessionStore keeps each rendezvous session as one JSON value in Redis.
+// Updates are read-modify-write under WATCH (see modify), and a sorted set of
+// active sessions enforces maxSessions. maxLifetime caps how far lease
+// refreshes can extend a session.
 type sessionStore struct {
 	client *redis.Client
 	prefix string
@@ -76,6 +91,10 @@ type sessionStore struct {
 	maxLifetime time.Duration
 }
 
+// rendezvousSession is the stored state for one pairing. Code is the opaque
+// derived session ID, never the human pairing code. Pending holds queued
+// messages keyed by destination role. NextSideID numbers each registration.
+// Stats is the authoritative outcome chosen from StatsByRole.
 type rendezvousSession struct {
 	Code        string                   `json:"code"`
 	CreatedUnix int64                    `json:"created_unix"`
@@ -88,6 +107,9 @@ type rendezvousSession struct {
 	StatsByRole map[string]transferStats `json:"stats_by_role,omitempty"`
 }
 
+// sessionPeer is one registered role. CapabilityHash is the verifier the
+// role's bearer capability must match; Info is set once the peer publishes
+// its metadata.
 type sessionPeer struct {
 	ID             uint32               `json:"id"`
 	Role           string               `json:"role"`
@@ -97,11 +119,15 @@ type sessionPeer struct {
 	LastUpdate     int64                `json:"last_update_unix"`
 }
 
+// msgPt is one queued mailbox message as stored in Redis.
 type msgPt struct {
 	Type string          `json:"type"`
 	Body json.RawMessage `json:"body"`
 }
 
+// transferStats is the telemetry a peer reports when a session ends. It is
+// client-supplied, so it is validated and sanitized before storage and used
+// only for dashboards, never for protocol decisions.
 type transferStats struct {
 	Mode           string `json:"mode,omitempty"`
 	Transport      string `json:"transport,omitempty"`
@@ -218,7 +244,9 @@ func (st *sessionStore) registerSender(ctx context.Context, code, capabilityHash
 			if mailboxCapabilityVerifierEqual(sess.Sender.CapabilityHash, capabilityHash) {
 				return nil
 			}
-			return errMailboxUnavailable
+			// Nameplates are public routing numbers, so reporting that one is
+			// taken reveals nothing secret and lets the sender pick another.
+			return errNameplateInUse
 		}
 		sess.Sender = &sessionPeer{
 			ID:             sess.NextSideID,
@@ -301,7 +329,7 @@ func (st *sessionStore) registerReceiver(ctx context.Context, code, capabilityHa
 			if mailboxCapabilityVerifierEqual(sess.Receiver.CapabilityHash, capabilityHash) {
 				return nil
 			}
-			return errMailboxUnavailable
+			return errNameplateInUse
 		}
 		if sess.Sender == nil {
 			return errMailboxUnavailable

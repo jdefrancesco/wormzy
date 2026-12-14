@@ -168,7 +168,7 @@ func metadataTestReader(t *testing.T, chunks ...[]byte) *aeadReader {
 	var wire bytes.Buffer
 	writer := &aeadWriter{w: &wire, aead: aead}
 	for _, chunk := range chunks {
-		if err := writer.WriteChunk(chunk); err != nil {
+		if err := writer.WriteChunk(frameKindTrailer, chunk); err != nil {
 			t.Fatalf("WriteChunk: %v", err)
 		}
 	}

@@ -15,6 +15,10 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// MailboxHTTPServer is the public v2 mailbox API. It fronts Redis so clients
+// never reach it directly, and applies payload bounds, admission limits, and
+// capability checks to every request. It sees peer metadata and signaling in
+// the clear, but cannot forge what the peers MAC with the PAKE key.
 type MailboxHTTPServer struct {
 	client    *redis.Client
 	ttl       time.Duration
@@ -38,13 +42,15 @@ func NewMailboxHTTPServer(redisURL string, ttl time.Duration) (*MailboxHTTPServe
 	server := &MailboxHTTPServer{
 		client:    client,
 		ttl:       ttl,
-		store:     newSessionStore(client, ttl, mailboxV2StorePrefix),
-		admission: newMailboxAdmission(client, mailboxV2StorePrefix),
+		store:     newSessionStore(client, ttl, mailboxStorePrefix),
+		admission: newMailboxAdmission(client, mailboxStorePrefix),
 	}
 	server.telemetry = newServiceTelemetryWithClient(client, "wormzy", "mailbox")
 	return server, nil
 }
 
+// ServeHTTP routes a mailbox request after capping its body size. Every API
+// route is a JSON POST; /healthz is the only GET.
 func (s *MailboxHTTPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	statusWriter := &responseStatusWriter{ResponseWriter: w, status: http.StatusOK}
 	if s.telemetry != nil {
@@ -98,11 +104,14 @@ func (s *MailboxHTTPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// responseStatusWriter records the status code a handler wrote so request
+// telemetry can count errors.
 type responseStatusWriter struct {
 	http.ResponseWriter
 	status int
 }
 
+// WriteHeader records status before forwarding it.
 func (w *responseStatusWriter) WriteHeader(status int) {
 	w.status = status
 	w.ResponseWriter.WriteHeader(status)
@@ -145,6 +154,10 @@ func (s *MailboxHTTPServer) newMailbox(role, code, capabilityHash string) *redis
 	}
 }
 
+// handleClaim registers a role's capability verifier on a session. It is the
+// only unauthenticated route, so it is rate limited before touching storage.
+// A receiver's claim may wait for the sender, so it takes a long-poll slot and
+// answers 204 when the server-side poll window lapses.
 func (s *MailboxHTTPServer) handleClaim(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Role           string `json:"role"`
@@ -191,12 +204,17 @@ func (s *MailboxHTTPServer) handleClaim(w http.ResponseWriter, r *http.Request) 
 			writeHTTPError(w, http.StatusServiceUnavailable, errMailboxUnavailable)
 			return
 		}
+		if errors.Is(err, errNameplateInUse) {
+			writeHTTPError(w, http.StatusConflict, errNameplateInUse)
+			return
+		}
 		writeHTTPError(w, http.StatusBadRequest, errMailboxUnavailable)
 		return
 	}
 	writeHTTPJSON(w, map[string]string{"code": code})
 }
 
+// handleStoreSelf stores the caller's validated peer metadata.
 func (s *MailboxHTTPServer) handleStoreSelf(w http.ResponseWriter, r *http.Request) {
 	capabilityHash, ok := s.authorizeMailboxOperation(w, r)
 	if !ok {
@@ -226,6 +244,7 @@ func (s *MailboxHTTPServer) handleStoreSelf(w http.ResponseWriter, r *http.Reque
 	writeHTTPJSON(w, map[string]string{"status": "ok"})
 }
 
+// handleWaitPeer long-polls for the opposite role's metadata.
 func (s *MailboxHTTPServer) handleWaitPeer(w http.ResponseWriter, r *http.Request) {
 	capabilityHash, ok := s.authorizeMailboxOperation(w, r)
 	if !ok {
@@ -261,6 +280,8 @@ func (s *MailboxHTTPServer) handleWaitPeer(w http.ResponseWriter, r *http.Reques
 	writeHTTPJSON(w, map[string]any{"info": info})
 }
 
+// handleSend queues one message for the opposite role. The body must decode
+// to bounded, valid JSON so a peer cannot use the mailbox for arbitrary blobs.
 func (s *MailboxHTTPServer) handleSend(w http.ResponseWriter, r *http.Request) {
 	capabilityHash, ok := s.authorizeMailboxOperation(w, r)
 	if !ok {
@@ -301,6 +322,7 @@ func (s *MailboxHTTPServer) handleSend(w http.ResponseWriter, r *http.Request) {
 	writeHTTPJSON(w, map[string]string{"status": "ok"})
 }
 
+// handleReceive long-polls for the next message queued for the caller.
 func (s *MailboxHTTPServer) handleReceive(w http.ResponseWriter, r *http.Request) {
 	capabilityHash, ok := s.authorizeMailboxOperation(w, r)
 	if !ok {
@@ -343,6 +365,7 @@ func (s *MailboxHTTPServer) handleReceive(w http.ResponseWriter, r *http.Request
 	})
 }
 
+// handleStats records a role's transfer telemetry on its session.
 func (s *MailboxHTTPServer) handleStats(w http.ResponseWriter, r *http.Request) {
 	capabilityHash, ok := s.authorizeMailboxOperation(w, r)
 	if !ok {
@@ -387,12 +410,15 @@ func (s *MailboxHTTPServer) handleStats(w http.ResponseWriter, r *http.Request) 
 	writeHTTPJSON(w, map[string]string{"status": "ok"})
 }
 
+// writeHTTPError writes status with a JSON {"error": ...} body. Callers pass
+// generic sentinels for anything that could reveal session state.
 func writeHTTPError(w http.ResponseWriter, status int, err error) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 }
 
+// writeHTTPJSON writes v as a 200 JSON response.
 func writeHTTPJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(v)
@@ -423,6 +449,8 @@ func requireMailboxJSONPost(w http.ResponseWriter, r *http.Request) bool {
 }
 
 // writeMailboxOperationError returns only generic authentication or availability failures.
+// A missing session and a wrong capability both map to 401 so callers cannot
+// probe which session identifiers exist.
 func writeMailboxOperationError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, errMailboxAuthentication),
@@ -460,6 +488,7 @@ func decodeStrictBoundedHTTPJSON(body io.Reader, dst any) error {
 	return nil
 }
 
+// handleHealthz reports healthy only while Redis answers a ping.
 func (s *MailboxHTTPServer) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	if err := s.client.Ping(r.Context()).Err(); err != nil {
 		writeHTTPError(w, http.StatusServiceUnavailable, errors.New("mailbox storage unavailable"))

@@ -1,3 +1,6 @@
+// Command mailbox serves the public Wormzy mailbox API (wormzy-mailbox). It
+// is the only component that talks to Redis on behalf of clients, which
+// rendezvous through it to exchange metadata and PAKE messages.
 package main
 
 import (
@@ -48,7 +51,7 @@ func main() {
 	srv := &http.Server{
 		Addr:    *listen,
 		Handler: server,
-		// /v2/wait-peer and /v2/receive are long-poll style endpoints and can
+		// /v3/wait-peer and /v3/receive are long-poll style endpoints and can
 		// legitimately hold the response open for most of the handshake window.
 		// Keep read timeouts strict, but do not enforce a short write timeout.
 		ReadTimeout:  15 * time.Second,

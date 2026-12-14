@@ -16,12 +16,17 @@ const (
 	serviceHeartbeatTTL     = 15 * time.Second
 )
 
+// operatorControlRecord is the operator-written control key. Draining makes
+// the mailbox refuse new sender sessions while existing ones finish.
 type operatorControlRecord struct {
 	Draining    bool   `json:"draining"`
 	UpdatedUnix int64  `json:"updated_unix"`
 	UpdatedBy   string `json:"updated_by"`
 }
 
+// serviceTelemetryRecord is the heartbeat a service publishes for the
+// dashboard. Counters are cumulative since StartedUnix; Active* and
+// WaitingPeers are gauges.
 type serviceTelemetryRecord struct {
 	Name              string `json:"name"`
 	StartedUnix       int64  `json:"started_unix"`
@@ -41,7 +46,9 @@ type serviceTelemetryRecord struct {
 }
 
 // ServiceTelemetry publishes short-lived service heartbeats and reads operator
-// controls from the same Redis instance used by the dashboard.
+// controls from the same Redis instance used by the dashboard. Every method
+// is safe on a nil receiver, so callers need not check whether telemetry is
+// enabled.
 type ServiceTelemetry struct {
 	client     *redis.Client
 	closeRedis bool
@@ -69,6 +76,8 @@ func NewServiceTelemetry(redisURL, prefix, name string) (*ServiceTelemetry, erro
 	return t, nil
 }
 
+// newServiceTelemetryWithClient builds telemetry on a shared client that the
+// caller keeps ownership of; Close will not close it.
 func newServiceTelemetryWithClient(client *redis.Client, prefix, name string) *ServiceTelemetry {
 	if prefix == "" {
 		prefix = defaultOperationsPrefix
@@ -86,10 +95,12 @@ func newServiceTelemetryWithClient(client *redis.Client, prefix, name string) *S
 	}
 }
 
+// serviceKey is the Redis key holding this service's heartbeat.
 func (t *ServiceTelemetry) serviceKey() string {
 	return fmt.Sprintf("%s:ops:services:%s", t.prefix, t.name)
 }
 
+// operatorControlKey is the Redis key holding the shared operator controls.
 func operatorControlKey(prefix string) string {
 	if prefix == "" {
 		prefix = defaultOperationsPrefix
@@ -97,6 +108,8 @@ func operatorControlKey(prefix string) string {
 	return fmt.Sprintf("%s:ops:control", prefix)
 }
 
+// readOperatorControl loads the operator controls. A missing key means
+// defaults (not draining).
 func readOperatorControl(ctx context.Context, client *redis.Client, prefix string) (operatorControlRecord, error) {
 	data, err := client.Get(ctx, operatorControlKey(prefix)).Bytes()
 	if err == redis.Nil {
@@ -195,6 +208,7 @@ func (t *ServiceTelemetry) Draining() bool {
 	return t.draining
 }
 
+// BeginRequest counts a request as in flight.
 func (t *ServiceTelemetry) BeginRequest() {
 	if t == nil {
 		return
@@ -204,6 +218,7 @@ func (t *ServiceTelemetry) BeginRequest() {
 	t.mu.Unlock()
 }
 
+// EndRequest completes a request; 4xx and 5xx statuses count as errors.
 func (t *ServiceTelemetry) EndRequest(status int) {
 	if t == nil {
 		return
@@ -219,6 +234,7 @@ func (t *ServiceTelemetry) EndRequest(status int) {
 	t.mu.Unlock()
 }
 
+// ConnectionOpened counts a new client connection.
 func (t *ServiceTelemetry) ConnectionOpened() {
 	if t == nil {
 		return
@@ -229,6 +245,7 @@ func (t *ServiceTelemetry) ConnectionOpened() {
 	t.mu.Unlock()
 }
 
+// ConnectionClosed releases an active connection.
 func (t *ServiceTelemetry) ConnectionClosed() {
 	if t == nil {
 		return
@@ -240,6 +257,7 @@ func (t *ServiceTelemetry) ConnectionClosed() {
 	t.mu.Unlock()
 }
 
+// SetWaitingPeers records how many relay peers await a partner.
 func (t *ServiceTelemetry) SetWaitingPeers(waiting int) {
 	if t == nil {
 		return
@@ -252,6 +270,7 @@ func (t *ServiceTelemetry) SetWaitingPeers(waiting int) {
 	t.mu.Unlock()
 }
 
+// PairStarted counts a relay pair that began forwarding.
 func (t *ServiceTelemetry) PairStarted() {
 	if t == nil {
 		return
@@ -261,6 +280,7 @@ func (t *ServiceTelemetry) PairStarted() {
 	t.mu.Unlock()
 }
 
+// PairFinished retires an active relay pair.
 func (t *ServiceTelemetry) PairFinished() {
 	if t == nil {
 		return
@@ -273,6 +293,7 @@ func (t *ServiceTelemetry) PairFinished() {
 	t.mu.Unlock()
 }
 
+// AddRelayBytes adds forwarded payload bytes to the running total.
 func (t *ServiceTelemetry) AddRelayBytes(n int64) {
 	if t == nil || n <= 0 {
 		return
@@ -282,6 +303,7 @@ func (t *ServiceTelemetry) AddRelayBytes(n int64) {
 	t.mu.Unlock()
 }
 
+// RecordError counts err and keeps its first 512 bytes as LastError.
 func (t *ServiceTelemetry) RecordError(err error) {
 	if t == nil || err == nil {
 		return

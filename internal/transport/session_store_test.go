@@ -304,8 +304,8 @@ func TestSessionStoreClaimIsIdempotentForSameVerifier(t *testing.T) {
 	if first.Sender.ID != second.Sender.ID || second.NextSideID != 2 {
 		t.Fatalf("sender retry changed registration: first=%+v second=%+v", first.Sender, second.Sender)
 	}
-	if _, err := store.registerSender(ctx, code, wrongHash); !errors.Is(err, errMailboxUnavailable) {
-		t.Fatalf("different sender verifier error = %v; want %v", err, errMailboxUnavailable)
+	if _, err := store.registerSender(ctx, code, wrongHash); !errors.Is(err, errNameplateInUse) {
+		t.Fatalf("different sender verifier error = %v; want %v", err, errNameplateInUse)
 	}
 	if _, err := store.registerReceiver(ctx, code, senderHash); !errors.Is(err, errMailboxUnavailable) {
 		t.Fatalf("shared role verifier error = %v; want %v", err, errMailboxUnavailable)
@@ -321,8 +321,8 @@ func TestSessionStoreClaimIsIdempotentForSameVerifier(t *testing.T) {
 	if firstReceiver.Receiver.ID != secondReceiver.Receiver.ID || secondReceiver.NextSideID != 3 {
 		t.Fatalf("receiver retry changed registration: first=%+v second=%+v", firstReceiver.Receiver, secondReceiver.Receiver)
 	}
-	if _, err := store.registerReceiver(ctx, code, wrongHash); !errors.Is(err, errMailboxUnavailable) {
-		t.Fatalf("different receiver verifier error = %v; want %v", err, errMailboxUnavailable)
+	if _, err := store.registerReceiver(ctx, code, wrongHash); !errors.Is(err, errNameplateInUse) {
+		t.Fatalf("different receiver verifier error = %v; want %v", err, errNameplateInUse)
 	}
 	persisted, err := client.Get(ctx, sessionStoreRedisKey(t, store, code)).Bytes()
 	if err != nil {

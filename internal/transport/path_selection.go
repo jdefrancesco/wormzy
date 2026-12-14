@@ -12,11 +12,15 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
+// directTarget is a validated peer candidate with its resolved UDP address.
 type directTarget struct {
 	cand rendezvous.Candidate
 	addr *net.UDPAddr
 }
 
+// directRaceResult is one direct worker's outcome. attempt is 0 for the
+// accept path and 1-3 for staggered dials. initiated is true when we dialed.
+// discard closes a connection that succeeded but lost the race.
 type directRaceResult struct {
 	conn      *quic.Conn
 	initiated bool
@@ -26,6 +30,8 @@ type directRaceResult struct {
 	discard   func()
 }
 
+// relayRaceResult is the relay worker's outcome. transport owns the
+// dedicated UDP socket used for the relay and must be closed with conn.
 type relayRaceResult struct {
 	conn      *quic.Conn
 	transport *quic.Transport
@@ -33,6 +39,9 @@ type relayRaceResult struct {
 	discard   func()
 }
 
+// progressivePathSelection is the outcome of the ICE stage. iceSession is
+// set when ICE won; otherwise it carries the refreshed peer candidates and
+// any UPnP mapping the legacy race should use.
 type progressivePathSelection struct {
 	peer             rendezvous.SelfInfo
 	directCandidates []rendezvous.Candidate
@@ -157,6 +166,8 @@ func prepareProgressivePath(
 	return selection
 }
 
+// legacyQUICPath is the authenticated winner of the legacy direct/relay race,
+// with the telemetry describing how the race went.
 type legacyQUICPath struct {
 	conn          *quic.Conn
 	initiated     bool
@@ -180,6 +191,10 @@ func (path *legacyQUICPath) cleanup() {
 	})
 }
 
+// legacyRaceWorkers tracks the goroutines racing for a legacy path. All
+// workers share ctx, so cancelling it stops the losers. The result channels
+// are buffered for every possible sender so no worker blocks after the
+// race is decided.
 type legacyRaceWorkers struct {
 	ctx           context.Context
 	cancel        context.CancelFunc
@@ -449,14 +464,13 @@ func establishLegacyQUICPath(
 	defer stopPunching()
 
 	quicTransport := &quic.Transport{Conn: udpConn}
-	serverTLS, err := selfSignedTLS()
+	serverTLS, err := newQUICServerTLS(alpn)
 	if err != nil {
 		return nil, err
 	}
-	serverTLS.NextProtos = []string{alpn}
 	// QUIC uses an ephemeral self-signed carrier; PAKE key confirmation below
 	// authenticates every candidate before it may win the race.
-	clientTLS := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{alpn}} // #nosec G402 -- PAKE authenticates the selected peer.
+	clientTLS := newQUICClientTLS(alpn)
 	quicConf := &quic.Config{
 		KeepAlivePeriod:      15 * time.Second,
 		MaxIdleTimeout:       cfg.IdleTimeout,

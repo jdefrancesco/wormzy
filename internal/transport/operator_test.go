@@ -93,7 +93,7 @@ func TestMetricsCollector_TerminateSession(t *testing.T) {
 	ctx := context.Background()
 	client := redis.NewClient(&redis.Options{Addr: mini.Addr()})
 	defer client.Close()
-	store := newSessionStore(client, 10*time.Minute, mailboxV2StorePrefix)
+	store := newSessionStore(client, 10*time.Minute, mailboxStorePrefix)
 	sessionID := sessionStoreTestID(0x54)
 	if _, err := store.registerSender(ctx, sessionID, sessionStoreTestCapability(t, 0x33)); err != nil {
 		t.Fatalf("register sender: %v", err)
@@ -162,7 +162,7 @@ func TestMetricsCollector_UsesRedisSessionTTL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal session: %v", err)
 	}
-	if err := client.Set(ctx, mailboxV2StorePrefix+":sessions:"+sessionID, payload, 10*time.Minute).Err(); err != nil {
+	if err := client.Set(ctx, mailboxStorePrefix+":sessions:"+sessionID, payload, 10*time.Minute).Err(); err != nil {
 		t.Fatalf("set session: %v", err)
 	}
 

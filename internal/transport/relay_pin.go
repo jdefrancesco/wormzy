@@ -51,11 +51,8 @@ func validateRelayPinEndpoint(addr string, digest []byte) error {
 // newRelayPinnedHTTPClient returns an HTTP client with additive SPKI verification.
 func newRelayPinnedHTTPClient(timeout time.Duration, expectedDigest []byte) *http.Client {
 	client := newHTTPClient(timeout)
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	tlsConfig := &tls.Config{}
-	if transport.TLSClientConfig != nil {
-		tlsConfig = transport.TLSClientConfig.Clone()
-	}
+	transport := newMailboxTransport()
+	tlsConfig := transport.TLSClientConfig
 	// A pin supplements the platform trust store and hostname check; it never
 	// turns ordinary certificate verification off.
 	tlsConfig.InsecureSkipVerify = false

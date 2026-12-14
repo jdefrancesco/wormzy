@@ -13,17 +13,14 @@ The file data path is separate:
 The official service is trusted for availability, metadata handling, and the
 mailbox's active role in pairing, not for routine file decryption: pairing
 secrets are generated on the clients and an honestly forwarded transfer keeps
-file bytes end-to-end encrypted. Generated secrets contain six uniform symbols
-from a 30-character alphabet (about 29.4 bits) and use the `xxx-xxx` display
-format. Pairing-code input accepts uppercase or lowercase ASCII and requires the
-hyphen. The mailbox receives a deterministic
-session identifier derived from that secret, so an operator or database reader
-can use the identifier to test pairing-code guesses offline. Exhausting the
-compact generated-code space is practical for an endpoint operator; the
-identifier is opaque, not password-hardened. An operator of a custom endpoint can also observe
-client IP addresses, timing, candidate metadata, and transfer activity; delay,
-drop, or reorder control traffic; and attempt active impersonation if it
-recovers the code. Only use a custom endpoint when that trust tradeoff is
+file bytes end-to-end encrypted. Codes look like `42-k7m-p9q`: the mailbox
+sees only an identifier derived from the nameplate (`42`), and the six-symbol
+password (about 29.4 bits) goes only into CPace. Neither an operator nor a
+database reader can test password guesses offline; an active attacker gets one
+online guess per session, and a wrong guess ends that session visibly. An
+operator of a custom endpoint can still observe client IP addresses, timing,
+candidate metadata, and transfer activity; delay, drop, or reorder control
+traffic; and deny service. Only use a custom endpoint when that trust tradeoff is
 acceptable, always use a fresh Wormzy-generated code, and keep Redis private.
 Production clients must use the HTTPS mailbox API rather than direct Redis
 credentials.
@@ -39,7 +36,7 @@ candidate metadata. Direct Redis mailbox connections are also restricted to
 loopback addresses or local Unix sockets, so production clients cannot bypass
 the HTTPS control plane with Redis credentials.
 
-Current deployments require only the v2 HTTPS mailbox and UDP relay. Remove or
+Current deployments require only the v3 HTTPS mailbox and UDP relay. Remove or
 disable any legacy `wormzy-rendezvous` systemd unit and do not expose its TCP
 port 9999; `make deploy` performs that retirement automatically.
 
@@ -47,12 +44,13 @@ Store `WORMZY_MAILBOX_REDIS` in `/etc/wormzy/mailbox.env` with restricted file
 permissions. The mailbox reads it directly from its environment so credentials
 do not appear in `ExecStart`, process arguments, startup logs, or systemd status.
 
-Mailbox capability authentication and opaque session routing are a breaking
-protocol revision, as are the direct peer-key-confirmation protocol and the
-relay's dedicated v2 ALPN. Deploy the updated
-mailbox and UDP relay before distributing updated clients. New clients fail
-closed against an old service instead of silently downgrading, and old clients
-will stop working when the v1 service is retired. Treat this as a coordinated
+Protocol v3 (nameplate routing under `/v3/` and `wormzy:v3:*`, the hybrid
+Noise + ML-KEM handshake, and the relay's `p2p-wormzy-relay-3` ALPN) is a
+breaking revision. Deploy the updated mailbox and UDP relay before distributing
+updated clients. New clients fail closed against an old service with an upgrade
+message instead of silently downgrading, and v2 clients stop working once the
+v3 service is live. A nameplate that is already active returns HTTP 409, which
+clients report as "that code's number is in use". Treat this as a coordinated
 cutover rather than a backward-compatible rolling upgrade.
 
 The mailbox and relay publish process heartbeats and activity counters to Redis for the operator console. Configure the relay with `WORMZY_RELAY_REDIS`, `WORMZY_METRICS_REDIS`, or the same `WORMZY_MAILBOX_REDIS` used by the mailbox. The Redis endpoint remains private; no public administration route is added.
@@ -100,6 +98,14 @@ mailbox.example.com {
 Reload Caddy (`sudo systemctl reload caddy`). Caddy issues/renews Let's Encrypt
 certificates automatically, so `wormzy` clients can use
 `https://mailbox.example.com` as their mailbox endpoint.
+
+Clients require TLS 1.3 and offer the hybrid post-quantum group
+`X25519MLKEM768` first, falling back to `X25519`. Use a proxy release that
+supports the hybrid group (Caddy 2.10 or newer enables it by default) so the
+mailbox control channel gets post-quantum protection too; a proxy limited to
+TLS 1.2 will be refused. Check what a deployment negotiates with
+`openssl s_client -connect mailbox.example.com:443 -groups X25519MLKEM768`
+(OpenSSL 3.5 or newer).
 
 ### 3. Health checks
 

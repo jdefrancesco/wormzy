@@ -12,6 +12,7 @@ import (
 	"github.com/jdefrancesco/wormzy/internal/stun"
 )
 
+// main runs one best-effort STUN discovery and prints the mapped address.
 func main() {
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
@@ -37,8 +38,10 @@ func main() {
 	fmt.Println("No STUN address discovered")
 }
 
+// logWriter sends slog output to stdout.
 type logWriter struct{}
 
+// Write prints p unchanged.
 func (logWriter) Write(p []byte) (int, error) {
 	return fmt.Print(string(p))
 }

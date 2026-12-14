@@ -16,7 +16,6 @@ import (
 
 	"github.com/jdefrancesco/wormzy/internal/rendezvous"
 	"github.com/quic-go/quic-go"
-	"golang.org/x/crypto/hkdf"
 )
 
 const (
@@ -25,7 +24,6 @@ const (
 	transferCompletionSenderConfirmed  = "sender-confirmed"
 	transferCompletionReceiverFinished = "receiver-finished"
 	transferCompletionSenderFinished   = "sender-finished"
-	transferCompletionKeyLabel         = "wormzy-transfer-completion-key-v1"
 	transferCompletionMACLabel         = "wormzy-transfer-completion-message-v1"
 	transferCompletionMaxMessageSize   = 2048
 	transferCompletionDigestSize       = 32
@@ -35,17 +33,25 @@ const (
 	transferIncompleteReason           = "wormzy transfer completion failed"
 )
 
+// transferCompletionMessage is one step of the receipt exchange. MAC is
+// keyed from the session secret and binds the step's role to the pairing code,
+// file size, and digest. The digest itself is never sent, so a relay on the
+// path learns nothing about the file contents.
 type transferCompletionMessage struct {
 	Role string `json:"role"`
 	MAC  string `json:"mac"`
 }
 
+// transferCompletionStream is the bidirectional control stream that carries
+// the receipt exchange; tests substitute it to inject failures.
 type transferCompletionStream interface {
 	io.Reader
 	io.Writer
 	SetDeadline(time.Time) error
 }
 
+// transferCompletionLingerStream is the read side used while waiting for
+// the peer's final FIN after a successful receipt.
 type transferCompletionLingerStream interface {
 	io.Reader
 	SetReadDeadline(time.Time) error
@@ -58,7 +64,7 @@ func finishTransferSession(
 	peer rendezvous.SelfInfo,
 	conn *quic.Conn,
 	code string,
-	fileKey []byte,
+	sessionKey []byte,
 	digest []byte,
 	size int64,
 	rep Reporter,
@@ -71,7 +77,7 @@ func finishTransferSession(
 	}
 	finishCtx, cancel := context.WithTimeout(ctx, transferCompletionTimeout(cfg.IdleTimeout))
 	defer cancel()
-	if err := exchangeAuthenticatedTransferCompletion(finishCtx, conn, cfg.Mode, code, fileKey, digest, size); err != nil {
+	if err := exchangeAuthenticatedTransferCompletion(finishCtx, conn, cfg.Mode, code, sessionKey, digest, size); err != nil {
 		_ = conn.CloseWithError(transferIncompleteCode, transferIncompleteReason)
 		return fmt.Errorf("authenticated transfer completion: %w", err)
 	}
@@ -103,7 +109,7 @@ func exchangeAuthenticatedTransferCompletion(
 	conn *quic.Conn,
 	mode string,
 	code string,
-	fileKey []byte,
+	sessionKey []byte,
 	digest []byte,
 	size int64,
 ) error {
@@ -123,7 +129,7 @@ func exchangeAuthenticatedTransferCompletion(
 	}
 	defer stream.Close()
 
-	if err := runTransferCompletionProtocol(ctx, stream, mode, code, fileKey, digest, size); err != nil {
+	if err := runTransferCompletionProtocol(ctx, stream, mode, code, sessionKey, digest, size); err != nil {
 		return err
 	}
 	// Both roles have sufficient authenticated application-level evidence after
@@ -164,7 +170,7 @@ func runTransferCompletionProtocol(
 	stream transferCompletionStream,
 	mode string,
 	code string,
-	fileKey []byte,
+	sessionKey []byte,
 	digest []byte,
 	size int64,
 ) error {
@@ -176,7 +182,7 @@ func runTransferCompletionProtocol(
 	}
 
 	send := func(role string) error {
-		message, err := newTransferCompletionMessage(code, role, fileKey, digest, size)
+		message, err := newTransferCompletionMessage(code, role, sessionKey, digest, size)
 		if err != nil {
 			return err
 		}
@@ -187,7 +193,7 @@ func runTransferCompletionProtocol(
 		if err != nil {
 			return err
 		}
-		return verifyTransferCompletionMessage(message, code, role, fileKey, digest, size)
+		return verifyTransferCompletionMessage(message, code, role, sessionKey, digest, size)
 	}
 
 	switch mode {
@@ -222,7 +228,7 @@ func runTransferCompletionProtocol(
 func newTransferCompletionMessage(
 	code string,
 	role string,
-	fileKey []byte,
+	sessionKey []byte,
 	digest []byte,
 	size int64,
 ) (transferCompletionMessage, error) {
@@ -232,8 +238,8 @@ func newTransferCompletionMessage(
 	if !validTransferCompletionRole(role) {
 		return transferCompletionMessage{}, fmt.Errorf("invalid transfer completion role %q", role)
 	}
-	if len(fileKey) != 32 {
-		return transferCompletionMessage{}, errors.New("invalid transfer completion file key")
+	if len(sessionKey) != 32 {
+		return transferCompletionMessage{}, errors.New("invalid transfer completion session key")
 	}
 	if len(digest) != transferCompletionDigestSize {
 		return transferCompletionMessage{}, errors.New("invalid transfer completion digest")
@@ -242,7 +248,7 @@ func newTransferCompletionMessage(
 		return transferCompletionMessage{}, errors.New("invalid transfer completion size")
 	}
 	message := transferCompletionMessage{Role: role}
-	mac, err := transferCompletionMAC(code, role, fileKey, digest, size)
+	mac, err := transferCompletionMAC(code, role, sessionKey, digest, size)
 	if err != nil {
 		return transferCompletionMessage{}, err
 	}
@@ -255,14 +261,14 @@ func verifyTransferCompletionMessage(
 	message transferCompletionMessage,
 	code string,
 	expectedRole string,
-	fileKey []byte,
+	sessionKey []byte,
 	expectedDigest []byte,
 	expectedSize int64,
 ) error {
 	if message.Role != expectedRole || !validTransferCompletionRole(message.Role) {
 		return fmt.Errorf("unexpected transfer completion role %q", message.Role)
 	}
-	wantMAC, err := transferCompletionMAC(code, message.Role, fileKey, expectedDigest, expectedSize)
+	wantMAC, err := transferCompletionMAC(code, message.Role, sessionKey, expectedDigest, expectedSize)
 	if err != nil {
 		return err
 	}
@@ -277,16 +283,17 @@ func verifyTransferCompletionMessage(
 	return nil
 }
 
-// transferCompletionMAC computes a domain-separated MAC using a key derived from the file key.
-func transferCompletionMAC(code, role string, fileKey, digest []byte, size int64) (string, error) {
+// transferCompletionMAC computes the completion receipt MAC under its own
+// key derived from the session secret.
+func transferCompletionMAC(code, role string, sessionKey, digest []byte, size int64) (string, error) {
 	if code == "" {
 		return "", errors.New("transfer completion code is empty")
 	}
 	if !validTransferCompletionRole(role) {
 		return "", fmt.Errorf("invalid transfer completion role %q", role)
 	}
-	if len(fileKey) != 32 {
-		return "", errors.New("invalid transfer completion file key")
+	if len(sessionKey) != 32 {
+		return "", errors.New("invalid transfer completion session key")
 	}
 	if len(digest) != transferCompletionDigestSize {
 		return "", errors.New("invalid transfer completion digest")
@@ -294,10 +301,11 @@ func transferCompletionMAC(code, role string, fileKey, digest []byte, size int64
 	if size < 0 {
 		return "", errors.New("invalid transfer completion size")
 	}
-	key := make([]byte, sha256.Size)
-	if _, err := io.ReadFull(hkdf.New(sha256.New, fileKey, nil, []byte(transferCompletionKeyLabel)), key); err != nil {
+	key, err := deriveSubkey(sessionKey, transferCompletionKeyLabel)
+	if err != nil {
 		return "", err
 	}
+	defer clear(key)
 	mac := hmac.New(sha256.New, key)
 	for _, field := range []string{
 		transferCompletionMACLabel,

@@ -75,6 +75,9 @@ func ShowHeader() string {
 	return boxStyle.Render(title + "\n" + subtitle + "  -  " + ver)
 }
 
+// options holds the parsed command line. Mode is "send" or "recv"; Relay,
+// TURN, and RelayPin are raw flag or environment values resolved into a
+// transport.Config later. TURN is a comma-separated URI list.
 type options struct {
 	Mode        string
 	File        string
@@ -87,10 +90,13 @@ type options struct {
 	IdleTimeout time.Duration
 	DevLoopback bool
 	NoUPnP      bool
+	NoClipboard bool
 	ShowNetwork bool
 	ShowLogs    bool
 	AutoExit    bool
 	LogFile     string
+	// ConfigSources lists the config files that were loaded.
+	ConfigSources []string
 }
 
 var (
@@ -123,6 +129,11 @@ func main() {
 	case errors.Is(err, errShowHelp):
 		return
 	case err != nil:
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+	opts, err = applyTeamSettings(opts)
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
@@ -163,9 +174,6 @@ func execute(opt options) error {
 			}
 			code = entered
 		}
-		if downloadDir == "" {
-			downloadDir = "."
-		}
 		absDir, err := filepath.Abs(downloadDir)
 		if err != nil {
 			return fmt.Errorf("invalid download directory: %w", err)
@@ -200,7 +208,7 @@ func execute(opt options) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	relayAddr := resolveRelay(opt.Relay)
+	relayAddr := opt.Relay
 	cfg := transport.Config{
 		Mode:             mode,
 		FilePath:         file,
@@ -211,7 +219,7 @@ func execute(opt options) error {
 		HandshakeTimeout: opt.Timeout,
 		IdleTimeout:      opt.IdleTimeout,
 		Loopback:         opt.DevLoopback,
-		DisableUPnP:      opt.NoUPnP || upnpDisabledByEnv(),
+		DisableUPnP:      opt.NoUPnP,
 		DownloadDir:      downloadDir,
 	}
 
@@ -234,6 +242,10 @@ func execute(opt options) error {
 	prog := tea.NewProgram(model, tea.WithAltScreen())
 
 	reporter := combineReporters(ui.NewReporter(prog), fileReporter)
+	if mode == "send" && !opt.NoClipboard {
+		onCopied := func() { prog.Send(ui.CodeCopiedMsg{}) }
+		reporter = combineReporters(reporter, newClipboardReporter(ctx, onCopied, reporter.Logf))
+	}
 	done := make(chan error, 1)
 
 	go func() {
@@ -264,9 +276,9 @@ func parseCLI(args []string) (options, error) {
 		return options{Mode: "version"}, nil
 	}
 	switch args[0] {
-	case "send":
+	case "send", "tx":
 		return parseSend(args[1:])
-	case "recv":
+	case "recv", "receive", "rx", "get":
 		return parseRecv(args[1:])
 	case "info":
 		return parseInfo(args[1:])
@@ -312,78 +324,89 @@ func writeGeneratedPairingCode(w io.Writer) error {
 	return err
 }
 
-// parseSend parses options for the send command.
+// parseSend parses options for the send command. Flags may come before or
+// after the file.
 func parseSend(args []string) (options, error) {
 	opt := options{Mode: "send"}
 	fs := flag.NewFlagSet("send", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.StringVar(&opt.File, "file", "", "file to send (optional if provided positionally)")
+	fs.StringVar(&opt.File, "file", "", "file or folder to send (optional if provided positionally)")
 	fs.StringVar(&opt.Code, "code", "", "preselect a canonical pairing code from `wormzy code`")
+	fs.BoolVar(&opt.NoClipboard, "no-clipboard", false, "do not copy the pairing code to the clipboard")
 	registerSharedFlags(fs, &opt)
 	fs.Usage = printSendUsage
 
-	// Allow the file argument in any position by plucking the first non-flag token
-	// before parsing flags.
-	var positional string
-	filtered := make([]string, 0, len(args))
-	for _, a := range args {
-		if positional == "" && !strings.HasPrefix(a, "-") {
-			positional = a
-			continue
-		}
-		filtered = append(filtered, a)
-	}
-
-	if err := fs.Parse(filtered); err != nil {
+	positional, err := parseInterspersed(fs, args)
+	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return options{}, errShowHelp
 		}
 		return options{}, err
 	}
-	rest := fs.Args()
-	if opt.File == "" && positional != "" {
-		opt.File = positional
+	if opt.File == "" && len(positional) > 0 {
+		opt.File, positional = positional[0], positional[1:]
 	}
-	if opt.File == "" && len(rest) > 0 {
-		opt.File = rest[0]
-		rest = rest[1:]
-	}
-	if len(rest) > 0 {
+	if len(positional) > 0 {
 		printSendUsage()
-		return options{}, fmt.Errorf("unexpected arguments: %s", strings.Join(rest, " "))
+		return options{}, fmt.Errorf("unexpected arguments: %s", strings.Join(positional, " "))
 	}
 	if opt.File == "" {
 		printSendUsage()
-		return options{}, fmt.Errorf("send requires a file (wormzy send <file>)")
+		return options{}, fmt.Errorf("send requires a file or folder (wormzy send <path>)")
 	}
 	return opt, nil
 }
 
-// parseRecv parses options for the receive command.
+// parseRecv parses options for the receive command. A code typed as
+// separate words ("42 k7m p9q") is joined with hyphens.
 func parseRecv(args []string) (options, error) {
-	opt := options{Mode: "recv", DownloadDir: "."}
+	opt := options{Mode: "recv"}
 	fs := flag.NewFlagSet("recv", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&opt.Code, "code", "", "wormzy pairing code")
-	fs.StringVar(&opt.DownloadDir, "download-dir", ".", "directory to store received files")
+	fs.StringVar(&opt.DownloadDir, "download-dir", "", "directory to store received files (default .)")
 	registerSharedFlags(fs, &opt)
 	fs.Usage = printRecvUsage
-	if err := fs.Parse(args); err != nil {
+	positional, err := parseInterspersed(fs, args)
+	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return options{}, errShowHelp
 		}
 		return options{}, err
 	}
-	rest := fs.Args()
-	if opt.Code == "" && len(rest) > 0 {
-		opt.Code = rest[0]
-		rest = rest[1:]
-	}
-	if len(rest) > 0 {
-		printRecvUsage()
-		return options{}, fmt.Errorf("unexpected arguments: %s", strings.Join(rest, " "))
+	if len(positional) > 0 {
+		if opt.Code != "" {
+			printRecvUsage()
+			return options{}, fmt.Errorf("unexpected arguments: %s", strings.Join(positional, " "))
+		}
+		opt.Code = strings.Join(positional, "-")
 	}
 	return opt, nil
+}
+
+// parseInterspersed parses flags that may appear before or after positional
+// arguments and returns the positional arguments in order. Everything after
+// a "--" argument is positional.
+func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
+	var trailing []string
+	for i, arg := range args {
+		if arg == "--" {
+			args, trailing = args[:i], args[i+1:]
+			break
+		}
+	}
+	var positional []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		rest := fs.Args()
+		if len(rest) == 0 {
+			return append(positional, trailing...), nil
+		}
+		positional = append(positional, rest[0])
+		args = rest[1:]
+	}
 }
 
 // parseInfo parses options for the info command.
@@ -425,30 +448,33 @@ func registerSharedFlags(fs *flag.FlagSet, opt *options) {
 // printGeneralUsage prints the top-level command usage.
 func printGeneralUsage() {
 	fmt.Println(usageHeadingStyle.Render("Usage"))
-	fmt.Println(usageCommandStyle.Render("  wormzy send <file> [flags]"))
-	fmt.Println(usageCommandStyle.Render("  wormzy recv [code] [flags]"))
+	fmt.Println(usageCommandStyle.Render("  wormzy send <file-or-folder> [flags]   (alias: tx)"))
+	fmt.Println(usageCommandStyle.Render("  wormzy recv [code] [flags]             (aliases: receive, rx, get)"))
 	fmt.Println(usageCommandStyle.Render("  wormzy info [flags]"))
 	fmt.Println(usageCommandStyle.Render("  wormzy code"))
 	fmt.Println(usageCommandStyle.Render("  wormzy version"))
 	fmt.Println()
+	fmt.Println(usageDescStyle.Render("The sender gets a code like 42-k7m-p9q; the receiver types it. That's it."))
+	fmt.Println(usageDescStyle.Render("Team settings live in /etc/wormzy/config or ~/.config/wormzy/config."))
 	fmt.Println(usageDescStyle.Render("Use `wormzy <command> -h` for command-specific flags."))
 }
 
 // printSendUsage prints usage for the send command.
 func printSendUsage() {
 	fmt.Println(usageHeadingStyle.Render("wormzy send"))
-	fmt.Println(usageDescStyle.Render("Send a file to your peer. Provide the file as a positional argument or with --file."))
+	fmt.Println(usageDescStyle.Render("Send a file or folder to your peer. Folders arrive as a folder."))
 	fmt.Println()
 	fmt.Println(usageHeadingStyle.Render("Flags"))
-	fmt.Println(formatFlagLine("--file", "file to send (optional if provided positionally)"))
-	fmt.Println(formatFlagLine("--code", "preselect a canonical code generated by `wormzy code`"))
+	fmt.Println(formatFlagLine("--file", "file or folder to send (optional if provided positionally)"))
+	fmt.Println(formatFlagLine("--code", "preselect a code generated by `wormzy code`"))
+	fmt.Println(formatFlagLine("--no-clipboard", "do not copy the pairing code to the clipboard (or WORMZY_CLIPBOARD=0)"))
 	printSharedFlags()
 }
 
 // printRecvUsage prints usage for the receive command.
 func printRecvUsage() {
 	fmt.Println(usageHeadingStyle.Render("wormzy recv"))
-	fmt.Println(usageDescStyle.Render("Receive a file from your peer. Leave the code blank to be prompted interactively."))
+	fmt.Println(usageDescStyle.Render("Receive a file or folder. Leave the code blank to be prompted."))
 	fmt.Println()
 	fmt.Println(usageHeadingStyle.Render("Flags"))
 	fmt.Println(formatFlagLine("--code", "pairing code provided by the sender"))
@@ -460,7 +486,7 @@ func printRecvUsage() {
 func printSharedFlags() {
 	fmt.Println(formatFlagLine("--relay", "HTTPS mailbox endpoint (loopback Redis is local-development only)"))
 	fmt.Println(formatFlagLine("--turn", "comma-separated authenticated TURN URLs (or env WORMZY_TURN_URLS)"))
-	fmt.Println(formatFlagLine("--relay-pin", "base64(SHA256(RawSubjectPublicKeyInfo)) HTTPS mailbox pin"))
+	fmt.Println(formatFlagLine("--relay-pin", "base64(SHA256(RawSubjectPublicKeyInfo)) HTTPS mailbox pin (or WORMZY_RELAY_PIN)"))
 	fmt.Println(formatFlagLine("--timeout", "pairing, handshake, and relay recovery setup timeout (default 1m30s)"))
 	fmt.Println(formatFlagLine("--idle-timeout", "max idle time after pairing before aborting (default 5m0s)"))
 	fmt.Println(formatFlagLine("--dev-loopback", "keep traffic on localhost for demos"))
@@ -488,10 +514,11 @@ func formatFlagLine(name, desc string) string {
 
 // runInfo reports the configured relay and TURN endpoints and probes relay reachability.
 func runInfo(opt options) error {
-	relay := resolveRelay(opt.Relay)
+	relay := opt.Relay
 	turns := effectiveTURNServers(opt.TURN, relay)
 	fmt.Println(usageHeadingStyle.Render("Mailbox probe"))
-	env := os.Getenv("WORMZY_RELAY_URL")
+	fmt.Println(formatFlagLine("Config files", formatConfigSources(opt.ConfigSources)))
+	env := os.Getenv(envRelayURL)
 	if env == "" {
 		env = "(not set)"
 	} else {
@@ -615,23 +642,20 @@ func relayDialTarget(relay string) (string, error) {
 func validateArgs(mode, file string) error {
 	if mode != "send" && mode != "recv" {
 		if mode == "" {
-			return fmt.Errorf("missing command; run `wormzy send <file>` or `wormzy recv`")
+			return fmt.Errorf("missing command; run `wormzy send <path>` or `wormzy recv`")
 		}
 		return fmt.Errorf("unknown mode %q; use send or recv", mode)
 	}
 	if mode == "send" && file == "" {
-		return fmt.Errorf("send requires a file (wormzy send <file>)")
+		return fmt.Errorf("send requires a file or folder (wormzy send <path>)")
 	}
 	if mode == "send" {
 		info, err := os.Stat(file)
 		if err != nil {
 			return fmt.Errorf("cannot access %q: %w", file, err)
 		}
-		if info.IsDir() {
-			return fmt.Errorf("cannot send directory %q; archive or compress it first, then send the resulting file", file)
-		}
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("cannot send %q because it is not a regular file", file)
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			return fmt.Errorf("cannot send %q because it is not a regular file or folder", file)
 		}
 	}
 	return nil
@@ -684,6 +708,8 @@ func runHeadless(ctx context.Context, cfg transport.Config, extra transport.Repo
 	}
 }
 
+// headlessReporter is the reporter used without a TUI. Detail logs go to
+// out, and the pairing code is printed exactly once as soon as it is known.
 type headlessReporter struct {
 	out      io.Writer
 	codeOnce sync.Once
@@ -704,10 +730,9 @@ func (r *headlessReporter) Logf(format string, args ...interface{}) {
 
 // Stage prints the pairing code as soon as rendezvous assigns it.
 func (r *headlessReporter) Stage(stage transport.Stage, _ transport.StageState, detail string) {
-	if stage != transport.StageRendezvous || !strings.HasPrefix(detail, "code ") {
-		return
+	if code, ok := pairingCodeFromStage(stage, detail); ok {
+		r.PrintPairingCode(code)
 	}
-	r.PrintPairingCode(strings.TrimSpace(strings.TrimPrefix(detail, "code ")))
 }
 
 // PrintPairingCode writes a non-empty pairing code at most once.
@@ -724,120 +749,13 @@ func (r *headlessReporter) PrintPairingCode(code string) {
 // promptForCode reads a pairing code from stdin.
 func promptForCode() (string, error) {
 	reader := bufio.NewReader(os.Stdin)
-	prompt := lipgloss.NewStyle().Foreground(lipgloss.Color("#777777")).Render("Pairing code → ")
+	prompt := lipgloss.NewStyle().Foreground(lipgloss.Color("#777777")).Render("Pairing code (like 42-k7m-p9q) → ")
 	fmt.Print(prompt)
 	code, err := reader.ReadString('\n')
 	if err != nil && err != io.EOF {
 		return "", err
 	}
 	return strings.TrimSpace(code), nil
-}
-
-// resolveRelay determines the mailbox/rendezvous endpoint.
-func resolveRelay(flagValue string) string {
-	if flagValue != "" {
-		return flagValue
-	}
-	if env := os.Getenv("WORMZY_RELAY_URL"); env != "" {
-		return env
-	}
-	if env := os.Getenv("WORMZY_RELAY"); env != "" {
-		return env
-	}
-	if cfg, ok := relayFromConfig(); ok {
-		return cfg
-	}
-	return transport.DefaultRelay()
-}
-
-// effectiveTURNServers returns configured TURN servers or relay-derived defaults.
-func effectiveTURNServers(flagValue, relayAddr string) []string {
-	if turns := resolveTURNServers(flagValue); len(turns) > 0 {
-		return turns
-	}
-	return transport.DefaultTURNServers(relayAddr)
-}
-
-// resolveTURNServers parses and deduplicates TURN servers from flags or the environment.
-func resolveTURNServers(flagValue string) []string {
-	raw := strings.TrimSpace(flagValue)
-	if raw == "" {
-		raw = strings.TrimSpace(os.Getenv("WORMZY_TURN_URLS"))
-	}
-	if raw == "" {
-		return nil
-	}
-	// Allow operators to pass either comma/semicolon lists or whitespace-separated values.
-	parts := strings.FieldsFunc(raw, func(r rune) bool {
-		switch r {
-		case ',', ';', ' ', '\n', '\t':
-			return true
-		default:
-			return false
-		}
-	})
-	if len(parts) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(parts))
-	seen := make(map[string]struct{}, len(parts))
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		if _, ok := seen[part]; ok {
-			continue
-		}
-		// Deduplicate exact entries to avoid duplicate candidate gathering work.
-		seen[part] = struct{}{}
-		out = append(out, part)
-	}
-	return out
-}
-
-// upnpDisabledByEnv reports whether WORMZY_UPNP explicitly disables UPnP.
-func upnpDisabledByEnv() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("WORMZY_UPNP"))) {
-	case "0", "false", "no", "off", "disabled":
-		return true
-	default:
-		return false
-	}
-}
-
-// formatTURNServerSummary formats TURN endpoints without exposing credentials.
-func formatTURNServerSummary(servers []string) string {
-	if len(servers) == 0 {
-		return "(none)"
-	}
-	redacted := make([]string, 0, len(servers))
-	for _, server := range servers {
-		redacted = append(redacted, transport.RedactICEServerEndpoint(server))
-	}
-	return strings.Join(redacted, ", ")
-}
-
-// relayFromConfig reads an optional relay override from config files.
-func relayFromConfig() (string, bool) {
-	paths := []string{
-		filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "wormzy", "relay"),
-		filepath.Join(os.Getenv("HOME"), ".config", "wormzy", "relay"),
-		"/etc/wormzy/relay",
-	}
-	for _, p := range paths {
-		if p == "" {
-			continue
-		}
-		data, err := os.ReadFile(p) // #nosec G304,G703 -- these are the invoking user's explicit config search paths.
-		if err != nil {
-			continue
-		}
-		if v := strings.TrimSpace(string(data)); v != "" {
-			return v, true
-		}
-	}
-	return "", false
 }
 
 // ensureDownloadDir validates or creates a download directory.
@@ -870,6 +788,8 @@ func combineReporters(reporters ...transport.Reporter) transport.Reporter {
 	return reporterMux{reporters: active}
 }
 
+// reporterMux fans one transport's progress out to several reporters, such
+// as the UI plus a log file.
 type reporterMux struct {
 	reporters []transport.Reporter
 }
@@ -900,6 +820,9 @@ func newFileReporter(w io.Writer) transport.Reporter {
 	return &fileReporter{out: w}
 }
 
+// fileReporter appends timestamped logs to a file. Stage updates carrying
+// the pairing code are redacted so the log is safe to share. mu serializes
+// writes from concurrent transport goroutines.
 type fileReporter struct {
 	mu  sync.Mutex
 	out io.Writer

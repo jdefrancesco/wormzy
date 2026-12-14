@@ -1,3 +1,6 @@
+// Package stun discovers this host's public (server-reflexive) UDP address
+// with STUN Binding requests (RFC 5389). Discovery is best effort: callers
+// treat a failure as "no reflexive candidate" rather than a fatal error.
 package stun
 
 import (
@@ -11,7 +14,7 @@ import (
 	stun "github.com/pion/stun/v3"
 )
 
-// List of public STUN servers
+// StunServers is the default list of public STUN servers, as host:port.
 var StunServers = []string{
 	"stun.l.google.com:19302",
 	"stun.l.google.com:5359",
@@ -24,8 +27,12 @@ var StunServers = []string{
 	"stun4.l.google.com:19302",
 }
 
+// Stun holds the result of a standalone discovery run (see NewStun). The
+// transfer path uses DiscoverOnConn instead, so the mapping it learns belongs
+// to the socket that will carry traffic.
 type Stun struct {
-	// Conn is the UDP socket used for both sending requests and receiving replies.
+	// Conn is not used by NewStun, which probes each server from its own
+	// ephemeral socket.
 	Conn *net.UDPConn
 	// IpV4Addr is the public IPv4 address discovered via STUN.
 	IpV4Addr *net.UDPAddr
@@ -37,6 +44,10 @@ type Stun struct {
 	MaxRetrans uint
 }
 
+// NewStun probes the default servers concurrently and records the first
+// mapped address in IpV4Addr. Failure is only logged; IpV4Addr stays nil.
+// Each probe uses its own ephemeral socket, so the address it finds is that
+// socket's NAT mapping and is only useful as a diagnostic.
 func NewStun() *Stun {
 	s := &Stun{
 		Servers:    StunServers,
@@ -51,6 +62,8 @@ func NewStun() *Stun {
 	return s
 }
 
+// discoverIPv4 races one probe per server and keeps the first success,
+// cancelling the rest.
 func (s *Stun) discoverIPv4() error {
 	servers := s.Servers
 	if len(servers) == 0 {
@@ -203,6 +216,10 @@ func DiscoverOnConn(ctx context.Context, conn *net.UDPConn, servers []string, rt
 	return nil, firstErr
 }
 
+// probeWithConn sends a Binding request from conn to server, resending after
+// each rto with no reply, up to maxRetrans times. Replies must come from the
+// server's address and decode as Binding success; XOR-MAPPED-ADDRESS is
+// preferred over the legacy MAPPED-ADDRESS, which some NATs rewrite.
 func probeWithConn(ctx context.Context, conn *net.UDPConn, server string, rto time.Duration, maxRetrans uint) (*net.UDPAddr, error) {
 	srv, err := net.ResolveUDPAddr("udp4", server)
 	if err != nil {

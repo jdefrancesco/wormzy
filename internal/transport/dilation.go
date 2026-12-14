@@ -21,6 +21,9 @@ const (
 	minCandidatePriority    = -10000
 )
 
+// buildCandidates lists this peer's legacy-path UDP candidates, best first:
+// UPnP mapping, STUN reflexive, LAN, then relay. Duplicates and empty
+// addresses are dropped. Loopback mode advertises only the local address.
 func buildCandidates(self rendezvous.SelfInfo, loopback bool, upnpAddr, relayAddr string) []rendezvous.Candidate {
 	var out []rendezvous.Candidate
 	seen := make(map[string]bool)
@@ -53,6 +56,10 @@ func buildCandidates(self rendezvous.SelfInfo, loopback bool, upnpAddr, relayAdd
 	return out
 }
 
+// selectPeerCandidates validates the peer's advertised candidates and splits
+// them into ranked direct targets plus at most one relay. Peer metadata is
+// attacker-influenced, so each entry is normalized and filtered before it
+// can become a dial target.
 func selectPeerCandidates(self, peer rendezvous.SelfInfo, loopback bool) ([]rendezvous.Candidate, *rendezvous.Candidate, error) {
 	if err := validatePeerCandidateMetadata(peer); err != nil {
 		return nil, nil, err
@@ -74,6 +81,8 @@ func selectPeerCandidates(self, peer rendezvous.SelfInfo, loopback bool) ([]rend
 	// candidates with connectivity checks. The legacy race must not dial a
 	// peer-supplied private address merely because the peer claims our public IP.
 	preferLocal := loopback
+	// Accept a peer relay candidate only if it names a relay we chose
+	// ourselves, so a peer cannot steer us to an arbitrary host.
 	allowedRelays := make(map[string]struct{})
 	for _, candidate := range self.Candidates {
 		if strings.EqualFold(candidate.Type, "relay") && strings.EqualFold(candidate.Proto, "udp") {
@@ -251,6 +260,9 @@ func safeCandidateText(value string) bool {
 	return true
 }
 
+// candidateRaceWeight orders direct candidates for dialing. A type bonus
+// dominates the advertised priority: LAN first in loopback mode, otherwise
+// UPnP, then reflexive, then the rest.
 func candidateRaceWeight(cand rendezvous.Candidate, preferLocal bool) int {
 	score := cand.Priority
 	switch strings.ToLower(cand.Type) {
@@ -270,6 +282,9 @@ func candidateRaceWeight(cand rendezvous.Candidate, preferLocal bool) int {
 	return score
 }
 
+// classifyCandidateByRemote finds which advertised candidate a connection
+// actually came from, for telemetry. It prefers an exact host:port match and
+// falls back to host only, since NATs often rewrite the source port.
 func classifyCandidateByRemote(remote net.Addr, candidates []rendezvous.Candidate) *rendezvous.Candidate {
 	if remote == nil {
 		return nil
@@ -301,6 +316,9 @@ func classifyCandidateByRemote(remote net.Addr, candidates []rendezvous.Candidat
 	return nil
 }
 
+// pickFallbackDirectCandidate returns the top-ranked candidate as the label
+// for a direct win that could not be classified, or a "direct-unknown"
+// placeholder when there are none.
 func pickFallbackDirectCandidate(candidates []rendezvous.Candidate) rendezvous.Candidate {
 	if len(candidates) == 0 {
 		return rendezvous.Candidate{
@@ -312,6 +330,8 @@ func pickFallbackDirectCandidate(candidates []rendezvous.Candidate) rendezvous.C
 	return candidates[0]
 }
 
+// hostPart returns the host of a host:port string, or addr unchanged if it
+// has no port.
 func hostPart(addr string) string {
 	if addr == "" {
 		return ""

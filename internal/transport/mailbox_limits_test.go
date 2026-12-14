@@ -39,7 +39,7 @@ func TestRedisFixedWindowLimiterCountsAndExpires(t *testing.T) {
 
 	client := redis.NewClient(&redis.Options{Addr: mini.Addr()})
 	defer client.Close()
-	limiter := newRedisFixedWindowLimiter(client, mailboxV2StorePrefix)
+	limiter := newRedisFixedWindowLimiter(client, mailboxStorePrefix)
 	now := time.Unix(120, 0)
 	limiter.now = func() time.Time { return now }
 
@@ -279,7 +279,7 @@ func TestMailboxHTTPServerPreAuthLimitsRotatingCapabilities(t *testing.T) {
 			t.Fatalf("attempt %d status = %d; want %d", attempt+1, response.Code, want)
 		}
 	}
-	keys, err := server.client.Keys(context.Background(), mailboxV2StorePrefix+":limits:authenticated-capability:*").Result()
+	keys, err := server.client.Keys(context.Background(), mailboxStorePrefix+":limits:authenticated-capability:*").Result()
 	if err != nil {
 		t.Fatalf("list capability limiter keys: %v", err)
 	}
@@ -419,7 +419,7 @@ func assertGenericMailboxRateLimit(t *testing.T, response *httptest.ResponseReco
 // assertMailboxLimitScopeCount verifies rejected narrow-scope traffic does not consume the global ceiling.
 func assertMailboxLimitScopeCount(t *testing.T, client *redis.Client, scope string, want int) {
 	t.Helper()
-	keys, err := client.Keys(context.Background(), mailboxV2StorePrefix+":limits:"+scope+":*").Result()
+	keys, err := client.Keys(context.Background(), mailboxStorePrefix+":limits:"+scope+":*").Result()
 	if err != nil {
 		t.Fatalf("list %s limiter keys: %v", scope, err)
 	}

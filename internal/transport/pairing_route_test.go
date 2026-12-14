@@ -5,27 +5,39 @@ import (
 	"testing"
 )
 
-const testPairingCode = "mfr-ggz"
+const testPairingCode = "42-mfr-ggz"
 
-// TestDeriveMailboxSessionIDHidesPairingCode verifies routing is stable,
-// domain-separated, and does not carry the human secret verbatim.
-func TestDeriveMailboxSessionIDHidesPairingCode(t *testing.T) {
+// TestDeriveMailboxSessionID_UsesOnlyNameplate verifies routing is stable,
+// domain-separated, and independent of the secret password: two codes that
+// share a nameplate route to the same session, so the identifier carries no
+// information an operator could use to test password guesses.
+func TestDeriveMailboxSessionID_UsesOnlyNameplate(t *testing.T) {
 	first, err := deriveMailboxSessionID(testPairingCode)
 	if err != nil {
 		t.Fatalf("derive mailbox session ID: %v", err)
 	}
-	second, err := deriveMailboxSessionID(strings.ToUpper(testPairingCode))
-	if err != nil {
-		t.Fatalf("derive normalized mailbox session ID: %v", err)
-	}
-	if first != second {
-		t.Fatalf("normalized IDs differ: %q != %q", first, second)
-	}
 	if !validMailboxSessionID(first) {
 		t.Fatalf("derived ID %q is invalid", first)
 	}
-	if strings.Contains(first, strings.ReplaceAll(testPairingCode, "-", "")) {
-		t.Fatalf("derived ID exposes pairing code: %q", first)
+	tests := []struct {
+		name     string
+		code     string
+		wantSame bool
+	}{
+		{"normalized spelling", strings.ToUpper(testPairingCode), true},
+		{"different password", "42-zzz-zzz", true},
+		{"different nameplate", "43-mfr-ggz", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := deriveMailboxSessionID(tt.code)
+			if err != nil {
+				t.Fatalf("derive mailbox session ID: %v", err)
+			}
+			if (got == first) != tt.wantSame {
+				t.Fatalf("deriveMailboxSessionID(%q) == base is %v; want %v", tt.code, got == first, tt.wantSame)
+			}
+		})
 	}
 }
 
@@ -44,7 +56,7 @@ func TestValidMailboxSessionIDRejectsNoncanonicalEncoding(t *testing.T) {
 // TestNormalizeConfiguredPairingCodeRequiresCurrentFormat verifies legacy
 // codes are rejected before any value reaches the mailbox.
 func TestNormalizeConfiguredPairingCodeRequiresCurrentFormat(t *testing.T) {
-	if _, err := normalizeConfiguredPairingCode("recv", "quick-code"); err == nil {
+	if _, err := normalizeConfiguredPairingCode("recv", "mfr-ggz"); err == nil {
 		t.Fatal("accepted legacy low-entropy pairing code")
 	}
 	if _, err := normalizeConfiguredPairingCode("recv", ""); err == nil {

@@ -20,19 +20,24 @@ import (
 const (
 	featureTransferRecoveryV1 = "transfer-recovery-v1"
 	transferRecoveryType      = "transfer-recovery-v1"
-	transferRecoveryMACLabel  = "wormzy-transfer-recovery-message-v1"
-	transferRecoveryKeyLabel  = "wormzy-transfer-recovery-relay-key-v1"
 	transferRecoveryCode      = quic.ApplicationErrorCode(0x575a03)
 	maxTransferRecoverySize   = 1024
 )
 
 var errPeerRequestsRecovery = errors.New("peer requested authenticated relay recovery")
 
+// transferRecoveryMessage asks the peer to restart the transfer through the
+// relay. MAC binds role and pairing code under the current attempt's file
+// key. That key is unique to one Noise handshake, so the mailbox can neither
+// forge a restart nor replay one from an earlier attempt.
 type transferRecoveryMessage struct {
 	Role string `json:"role"`
 	MAC  string `json:"mac"`
 }
 
+// fileTransferError marks a failure in the file stream itself, as opposed
+// to setup or completion. Only these failures are eligible for relay
+// recovery.
 type fileTransferError struct {
 	err error
 }
@@ -53,7 +58,7 @@ func transferWithRelayRecovery(
 	mbox mailbox,
 	peer rendezvous.SelfInfo,
 	code string,
-	fileKey []byte,
+	sessionKey []byte,
 	stats *transferStats,
 ) (res *Result, finalErr error) {
 	defer func() {
@@ -64,7 +69,7 @@ func transferWithRelayRecovery(
 	canRecover := stats.Transport == "p2p" && mbox != nil && cfg.relayCandidateAddr() != "" &&
 		peerSupportsFeature(peer, featureTransferRecoveryV1)
 	if !canRecover {
-		res, err := transferEncryptedFileSession(ctx, cfg, rep, conn, peer, code, fileKey, stats)
+		res, err := transferEncryptedFileSession(ctx, cfg, rep, conn, peer, code, sessionKey, stats)
 		if stats.Transport == "p2p" && recoverableFileTransferError(err) &&
 			!peerSupportsFeature(peer, featureTransferRecoveryV1) {
 			return nil, fmt.Errorf("%w; automatic relay recovery requires updating Wormzy on both devices", err)
@@ -81,7 +86,7 @@ func transferWithRelayRecovery(
 		defer close(watchDone)
 		message, err := receiveMailboxType(watchCtx, mbox, transferRecoveryType)
 		if err == nil {
-			err = verifyTransferRecoveryMessage(message.Body, code, oppositeRole(cfg.Mode), fileKey)
+			err = verifyTransferRecoveryMessage(message.Body, code, oppositeRole(cfg.Mode), sessionKey)
 			if err == nil {
 				cancelTransfer(errPeerRequestsRecovery)
 			} else {
@@ -96,7 +101,7 @@ func transferWithRelayRecovery(
 		<-watchDone
 	}()
 
-	res, err := transferEncryptedFileSession(transferCtx, cfg, rep, conn, peer, code, fileKey, stats)
+	res, err := transferEncryptedFileSession(transferCtx, cfg, rep, conn, peer, code, sessionKey, stats)
 	if err == nil {
 		return res, nil
 	}
@@ -115,7 +120,7 @@ func transferWithRelayRecovery(
 	rep.Stage(StageTransfer, StageStateRunning, "connection interrupted; coordinating relay restart (1/1)")
 	recoveryCtx, cancelRecovery := context.WithTimeout(ctx, cfg.HandshakeTimeout)
 	defer cancelRecovery()
-	ready, messageErr := newTransferRecoveryMessage(code, cfg.Mode, fileKey)
+	ready, messageErr := newTransferRecoveryMessage(code, cfg.Mode, sessionKey)
 	if messageErr != nil {
 		return nil, messageErr
 	}
@@ -134,7 +139,11 @@ func transferWithRelayRecovery(
 		return nil, fmt.Errorf("relay recovery timed out waiting for peer: %w", recoveryCtx.Err())
 	}
 	// Both file-stream calls have now unwound, removing incomplete downloads.
-	recoveryKey := deriveRelayRecoveryKey(fileKey)
+	recoveryKey, keyErr := deriveRelayRecoveryKey(sessionKey)
+	if keyErr != nil {
+		return nil, fmt.Errorf("relay recovery key derivation failed: %w", keyErr)
+	}
+	defer clear(recoveryKey)
 	relayConn, carrier, dialErr := dialRelay(recoveryCtx, cfg.relayCandidateAddr(), cfg)
 	if dialErr != nil {
 		return nil, fmt.Errorf("relay recovery connection failed: %w", dialErr)
@@ -152,7 +161,7 @@ func transferWithRelayRecovery(
 	}
 	rep.Stage(StageQUIC, StageStateDone, "relay recovery")
 	rep.Stage(StageNoise, StageStateRunning, "authenticating relay restart")
-	retryFileKey, sas, noiseErr := runNoiseOverConfirmedQUIC(recoveryCtx, relayConn, cfg.Mode == "send", recoveryKey, cfg.HandshakeTimeout)
+	retrySessionKey, sas, noiseErr := runNoiseOverConfirmedQUIC(recoveryCtx, relayConn, cfg.Mode == "send", recoveryKey, cfg.HandshakeTimeout)
 	if noiseErr != nil {
 		return nil, fmt.Errorf("relay recovery Noise handshake failed: %w", noiseErr)
 	}
@@ -165,7 +174,7 @@ func transferWithRelayRecovery(
 	rep.Logf("transfer/recovery restarting file from byte zero over relay (1/1)")
 	rep.Stage(StageNoise, StageStateDone, fmt.Sprintf("confirm SAS %s", sas))
 	rep.Stage(StageTransfer, StageStateRunning, "restarting file from 0% over relay (1/1)")
-	res, retryErr := transferEncryptedFileSession(ctx, cfg, rep, relayConn, peer, code, retryFileKey, stats)
+	res, retryErr := transferEncryptedFileSession(ctx, cfg, rep, relayConn, peer, code, retrySessionKey, stats)
 	if retryErr != nil {
 		return nil, fmt.Errorf("relay recovery failed after one restart: %w", retryErr)
 	}
@@ -224,21 +233,25 @@ func eligibleTransferRecovery(err error, peerRequested bool) bool {
 	return errors.As(err, &streamErr) && !streamErr.Remote && streamErr.ErrorCode == 0
 }
 
-// newTransferRecoveryMessage binds a role's restart agreement to the current Noise-derived file key.
-func newTransferRecoveryMessage(code, role string, fileKey []byte) (transferRecoveryMessage, error) {
-	if code == "" || validateMailboxRole(role) != nil || len(fileKey) != 32 {
+// newTransferRecoveryMessage binds a role's restart agreement to the current session secret.
+func newTransferRecoveryMessage(code, role string, sessionKey []byte) (transferRecoveryMessage, error) {
+	if code == "" || validateMailboxRole(role) != nil || len(sessionKey) != sessionSecretSize {
 		return transferRecoveryMessage{}, errors.New("invalid transfer recovery authentication material")
 	}
-	return transferRecoveryMessage{Role: role, MAC: transferRecoveryMAC(code, role, fileKey)}, nil
+	mac, err := transferRecoveryMAC(code, role, sessionKey)
+	if err != nil {
+		return transferRecoveryMessage{}, err
+	}
+	return transferRecoveryMessage{Role: role, MAC: mac}, nil
 }
 
 // verifyTransferRecoveryMessage rejects malformed, forged, wrong-role, and stale-attempt agreements.
-func verifyTransferRecoveryMessage(raw json.RawMessage, code, role string, fileKey []byte) error {
+func verifyTransferRecoveryMessage(raw json.RawMessage, code, role string, sessionKey []byte) error {
 	var message transferRecoveryMessage
 	if err := decodeStrictICEMessage(raw, maxTransferRecoverySize, &message); err != nil {
 		return fmt.Errorf("decode transfer recovery: %w", err)
 	}
-	want, err := newTransferRecoveryMessage(code, role, fileKey)
+	want, err := newTransferRecoveryMessage(code, role, sessionKey)
 	if err != nil {
 		return err
 	}
@@ -250,20 +263,25 @@ func verifyTransferRecoveryMessage(raw json.RawMessage, code, role string, fileK
 	return nil
 }
 
-// transferRecoveryMAC authenticates the role, pairing code, and protocol with unambiguous field lengths.
-func transferRecoveryMAC(code, role string, fileKey []byte) string {
-	mac := hmac.New(sha256.New, fileKey)
-	for _, field := range []string{transferRecoveryMACLabel, code, role} {
+// transferRecoveryMAC authenticates the role and pairing code with
+// unambiguous field lengths, under a key reserved for recovery messages.
+func transferRecoveryMAC(code, role string, sessionKey []byte) (string, error) {
+	key, err := deriveSubkey(sessionKey, transferRecoveryMACLabel)
+	if err != nil {
+		return "", err
+	}
+	defer clear(key)
+	mac := hmac.New(sha256.New, key)
+	for _, field := range []string{code, role} {
 		_, _ = mac.Write([]byte(strconv.Itoa(len(field))))
 		_, _ = mac.Write([]byte{':'})
 		_, _ = mac.Write([]byte(field))
 	}
-	return hex.EncodeToString(mac.Sum(nil))
+	return hex.EncodeToString(mac.Sum(nil)), nil
 }
 
-// deriveRelayRecoveryKey creates a separate relay identity and PAKE proof key for this restart attempt.
-func deriveRelayRecoveryKey(fileKey []byte) []byte {
-	mac := hmac.New(sha256.New, fileKey)
-	_, _ = mac.Write([]byte(transferRecoveryKeyLabel))
-	return mac.Sum(nil)
+// deriveRelayRecoveryKey derives the PAKE-equivalent key that authenticates
+// the relay restart, separate from every key used before the restart.
+func deriveRelayRecoveryKey(sessionKey []byte) ([]byte, error) {
+	return deriveSubkey(sessionKey, transferRecoveryKeyLabel)
 }

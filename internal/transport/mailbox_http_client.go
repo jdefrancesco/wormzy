@@ -19,16 +19,25 @@ import (
 
 const (
 	maxHTTPMailboxPayloadSize = 128 << 10
-	mailboxHTTPClaimPath      = "/v2/claim"
-	mailboxHTTPSelfPath       = "/v2/self"
-	mailboxHTTPWaitPeerPath   = "/v2/wait-peer" // #nosec G101 -- HTTP route, not a credential.
-	mailboxHTTPSendPath       = "/v2/send"
-	mailboxHTTPReceivePath    = "/v2/receive"
-	mailboxHTTPStatsPath      = "/v2/stats"
+	mailboxHTTPClaimPath      = "/v3/claim"
+	mailboxHTTPSelfPath       = "/v3/self"
+	mailboxHTTPWaitPeerPath   = "/v3/wait-peer" // #nosec G101 -- HTTP route, not a credential.
+	mailboxHTTPSendPath       = "/v3/send"
+	mailboxHTTPReceivePath    = "/v3/receive"
+	mailboxHTTPStatsPath      = "/v3/stats"
 )
 
-var errInvalidMailboxEndpoint = errors.New("invalid mailbox endpoint")
+var (
+	errInvalidMailboxEndpoint  = errors.New("invalid mailbox endpoint")
+	errMailboxProtocolMismatch = errors.New("mailbox server speaks a different Wormzy protocol version")
+)
 
+// httpMailbox is the production mailbox client for the v2 HTTP API. Claim
+// registers only capabilityHash; later requests carry the raw capability as a
+// bearer token, so the server can check ownership without storing the secret.
+// Errors are flattened to a few sentinels so server detail never reaches
+// the user. An invalid endpoint is held in capabilityErr and returned by
+// every operation instead of panicking at construction time.
 type httpMailbox struct {
 	client         *http.Client
 	base           *url.URL
@@ -108,12 +117,15 @@ func isLoopbackMailboxHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// endpoint joins route p onto the base URL, keeping any base path prefix.
 func (m *httpMailbox) endpoint(p string) string {
 	u := *m.base
 	u.Path = path.Join(u.Path, p)
 	return u.String()
 }
 
+// Claim registers this role on session requested, long-polling while a
+// receiver waits for the sender to appear.
 func (m *httpMailbox) Claim(ctx context.Context, requested string) (string, error) {
 	if m.capabilityErr != nil {
 		return "", m.capabilityErr
@@ -143,6 +155,7 @@ func (m *httpMailbox) Claim(ctx context.Context, requested string) (string, erro
 	return resp.Code, nil
 }
 
+// StoreSelf publishes this peer's metadata and candidates to the session.
 func (m *httpMailbox) StoreSelf(ctx context.Context, info rendezvous.SelfInfo) error {
 	req := struct {
 		Role string              `json:"role"`
@@ -156,6 +169,7 @@ func (m *httpMailbox) StoreSelf(ctx context.Context, info rendezvous.SelfInfo) e
 	return m.doJSON(ctx, http.MethodPost, mailboxHTTPSelfPath, req, nil)
 }
 
+// WaitPeer long-polls until the opposite role has published its metadata.
 func (m *httpMailbox) WaitPeer(ctx context.Context) (*rendezvous.SelfInfo, error) {
 	req := struct {
 		Role string `json:"role"`
@@ -173,6 +187,8 @@ func (m *httpMailbox) WaitPeer(ctx context.Context) (*rendezvous.SelfInfo, error
 	return &resp.Info, nil
 }
 
+// Send JSON-encodes body and queues it for the opposite role. The body is
+// base64-wrapped so the server treats it as opaque bytes.
 func (m *httpMailbox) Send(ctx context.Context, typ string, body any) error {
 	raw, err := json.Marshal(body)
 	if err != nil {
@@ -195,6 +211,8 @@ func (m *httpMailbox) Send(ctx context.Context, typ string, body any) error {
 	return m.doJSON(ctx, http.MethodPost, mailboxHTTPSendPath, req, nil)
 }
 
+// Receive long-polls for the next message queued for this role. The server
+// is untrusted, so the envelope is revalidated and the body must be JSON.
 func (m *httpMailbox) Receive(ctx context.Context) (mailboxMessage, error) {
 	req := struct {
 		Role string `json:"role"`
@@ -236,6 +254,7 @@ func (m *httpMailbox) Close() error {
 	return nil
 }
 
+// ReportStats sends this role's transfer telemetry for operator dashboards.
 func (m *httpMailbox) ReportStats(ctx context.Context, stats transferStats) error {
 	req := struct {
 		Role           string `json:"role"`
@@ -265,6 +284,10 @@ func (m *httpMailbox) ReportStats(ctx context.Context, stats transferStats) erro
 	return m.doJSON(ctx, http.MethodPost, mailboxHTTPStatsPath, req, nil)
 }
 
+// doJSON performs one bounded JSON request. It maps outcomes onto mailbox
+// sentinels: 204 on a long-poll route is errMailboxPollAgain, 401 is
+// errMailboxAuthentication, a pin mismatch stays distinct so users can tell
+// it apart, and anything else is errMailboxUnavailable.
 func (m *httpMailbox) doJSON(ctx context.Context, method, endpoint string, reqBody any, respBody any) error {
 	if m.capabilityErr != nil {
 		return m.capabilityErr
@@ -283,6 +306,8 @@ func (m *httpMailbox) doJSON(ctx context.Context, method, endpoint string, reqBo
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	// Claim proves nothing yet: it registers the capability hash. Every later
+	// call presents the capability that hash commits to.
 	if endpoint != mailboxHTTPClaimPath {
 		if m.capability == "" {
 			return errMailboxAuthentication
@@ -317,6 +342,16 @@ func (m *httpMailbox) doJSON(ctx context.Context, method, endpoint string, reqBo
 		_ = decodeStrictBoundedHTTPJSON(bytes.NewReader(raw), &apiErr)
 		if resp.StatusCode == http.StatusUnauthorized {
 			return errMailboxAuthentication
+		}
+		if endpoint == mailboxHTTPClaimPath {
+			switch resp.StatusCode {
+			case http.StatusConflict:
+				return errNameplateInUse
+			case http.StatusNotFound:
+				// Every current mailbox serves the claim route, so a 404
+				// means the server speaks a different protocol version.
+				return errMailboxProtocolMismatch
+			}
 		}
 		return errMailboxUnavailable
 	}

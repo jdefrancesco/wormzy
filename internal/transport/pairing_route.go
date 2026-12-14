@@ -11,22 +11,23 @@ import (
 )
 
 const (
-	mailboxSessionIDPrefix = "mbx2-"
-	mailboxSessionIDLabel  = "wormzy-mailbox-session-id-v2"
+	mailboxSessionIDPrefix = "mbx3-"
+	mailboxSessionIDLabel  = "wormzy-mailbox-session-id-v3"
 	mailboxSessionIDBytes  = sha256.Size
 	mailboxSessionIDLength = len(mailboxSessionIDPrefix) + 43
 )
 
-// deriveMailboxSessionID turns the pairing secret into an opaque routing
-// identifier. The deterministic identifier hides the raw code but still lets
-// a mailbox operator verify guesses offline.
+// deriveMailboxSessionID turns the public nameplate of a pairing code into the
+// mailbox routing identifier. Only the nameplate is hashed: the password part
+// of the code never reaches the mailbox, so an operator who sees the
+// identifier cannot test password guesses offline.
 func deriveMailboxSessionID(code string) (string, error) {
-	normalized, err := rendezvous.NormalizeCode(code)
+	nameplate, err := rendezvous.CodeNameplate(code)
 	if err != nil {
 		return "", err
 	}
 	hash := sha256.New()
-	for _, field := range []string{mailboxSessionIDLabel, normalized} {
+	for _, field := range []string{mailboxSessionIDLabel, nameplate} {
 		_, _ = hash.Write([]byte(strconv.Itoa(len(field))))
 		_, _ = hash.Write([]byte{':'})
 		_, _ = hash.Write([]byte(field))

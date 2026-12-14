@@ -14,6 +14,10 @@ import (
 	"github.com/jdefrancesco/wormzy/internal/rendezvous"
 )
 
+// redisMailbox talks to Redis directly. It is the development and test
+// backend; production clients use httpMailbox, and the mailbox HTTP server
+// keeps Redis private. capability is this role's random secret, and only its
+// hash is stored server-side.
 type redisMailbox struct {
 	client         *redis.Client
 	code           string
@@ -27,6 +31,9 @@ type redisMailbox struct {
 	store *sessionStore
 }
 
+// newRedisMailbox connects to the Redis at addr. With no address, or when
+// the default endpoint is unreachable, it falls back to an in-process
+// miniredis so local tests and loopback runs need no external services.
 func newRedisMailbox(ctx context.Context, addr string, ttl time.Duration, role string) (*redisMailbox, error) {
 	if err := validateMailboxRole(role); err != nil {
 		return nil, err
@@ -49,6 +56,8 @@ func newRedisMailbox(ctx context.Context, addr string, ttl time.Duration, role s
 	return newRedisMailboxWithClient(client, ttl, role, nil)
 }
 
+// newRedisMailboxWithClient wraps an existing client and generates a fresh
+// role capability. stop, if non-nil, runs on Close (used to stop miniredis).
 func newRedisMailboxWithClient(client *redis.Client, ttl time.Duration, role string, stop func()) (*redisMailbox, error) {
 	if err := validateMailboxRole(role); err != nil {
 		return nil, err
@@ -65,10 +74,11 @@ func newRedisMailboxWithClient(client *redis.Client, ttl time.Duration, role str
 		capability:     capability,
 		capabilityHash: capabilityHash,
 		stop:           stop,
-		store:          newSessionStore(client, ttl, mailboxV2StorePrefix),
+		store:          newSessionStore(client, ttl, mailboxStorePrefix),
 	}, nil
 }
 
+// Close stops any embedded server and closes the Redis client.
 func (m *redisMailbox) Close() error {
 	if m == nil || m.client == nil {
 		return nil
@@ -79,6 +89,9 @@ func (m *redisMailbox) Close() error {
 	return m.client.Close()
 }
 
+// useEmbeddedByDefault reports whether to skip the network entirely: only
+// when no explicit address was given and the default target does not accept
+// a TCP connection within 200ms.
 func useEmbeddedByDefault(addr string, opts *redis.Options) bool {
 	if addr != "" && addr != defaultRelay {
 		return false
@@ -95,6 +108,9 @@ func useEmbeddedByDefault(addr string, opts *redis.Options) bool {
 	return false
 }
 
+// startEmbeddedMailbox runs a private miniredis for this process. Both peers
+// must live in the same process to meet there, so it only serves tests and
+// single-process loopback runs.
 func startEmbeddedMailbox(ttl time.Duration, role string) (*redisMailbox, error) {
 	if err := validateMailboxRole(role); err != nil {
 		return nil, err
@@ -107,6 +123,9 @@ func startEmbeddedMailbox(ttl time.Duration, role string) (*redisMailbox, error)
 	return newRedisMailboxWithClient(client, ttl, role, mini.Close)
 }
 
+// Claim registers this role on session requested. A sender creates the
+// session unless operators have set the service to draining. A receiver
+// polls until the sender has registered or ctx ends, so it may start first.
 func (m *redisMailbox) Claim(ctx context.Context, requested string) (string, error) {
 	if err := validateMailboxRole(m.role); err != nil {
 		return "", err
@@ -148,6 +167,7 @@ func (m *redisMailbox) Claim(ctx context.Context, requested string) (string, err
 	}
 }
 
+// StoreSelf publishes this peer's metadata and candidates to the session.
 func (m *redisMailbox) StoreSelf(ctx context.Context, info rendezvous.SelfInfo) error {
 	if err := validateMailboxRole(m.role); err != nil {
 		return err
@@ -158,6 +178,7 @@ func (m *redisMailbox) StoreSelf(ctx context.Context, info rendezvous.SelfInfo) 
 	return m.store.updatePeerInfo(ctx, m.code, m.role, m.capabilityHash, info)
 }
 
+// WaitPeer blocks until the opposite role has published its metadata.
 func (m *redisMailbox) WaitPeer(ctx context.Context) (*rendezvous.SelfInfo, error) {
 	if err := validateMailboxRole(m.role); err != nil {
 		return nil, err
@@ -168,6 +189,7 @@ func (m *redisMailbox) WaitPeer(ctx context.Context) (*rendezvous.SelfInfo, erro
 	return m.store.waitForPeer(ctx, m.code, m.role, m.capabilityHash)
 }
 
+// Send JSON-encodes body and queues it for the opposite role.
 func (m *redisMailbox) Send(ctx context.Context, typ string, body any) error {
 	if err := validateMailboxRole(m.role); err != nil {
 		return err
@@ -184,6 +206,7 @@ func (m *redisMailbox) Send(ctx context.Context, typ string, body any) error {
 	return m.store.enqueue(ctx, m.code, m.role, dest, m.capabilityHash, msg)
 }
 
+// Receive blocks for the next message queued for this role.
 func (m *redisMailbox) Receive(ctx context.Context) (mailboxMessage, error) {
 	if err := validateMailboxRole(m.role); err != nil {
 		return mailboxMessage{}, err
@@ -194,6 +217,7 @@ func (m *redisMailbox) Receive(ctx context.Context) (mailboxMessage, error) {
 	return m.store.dequeue(ctx, m.code, m.role, m.capabilityHash)
 }
 
+// ReportStats records this role's transfer telemetry on the session.
 func (m *redisMailbox) ReportStats(ctx context.Context, stats transferStats) error {
 	if err := validateMailboxRole(m.role); err != nil {
 		return err
@@ -207,6 +231,8 @@ func (m *redisMailbox) ReportStats(ctx context.Context, stats transferStats) err
 	return m.store.recordStats(ctx, m.code, m.role, m.capabilityHash, stats)
 }
 
+// Cleanup deletes the session record. It is best effort; the TTL removes
+// the record anyway if this fails.
 func (m *redisMailbox) Cleanup(ctx context.Context) {
 	if validateMailboxRole(m.role) != nil {
 		return

@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -37,8 +36,13 @@ const (
 	maxICECandidateLength       = 2048
 )
 
+// errICESkipped means the peer did not advertise ICE support, so path
+// selection should go straight to the legacy direct race.
 var errICESkipped = errors.New("ice path skipped")
 
+// iceAuthMessage carries one peer's ICE ufrag and password over the mailbox.
+// MAC binds them to the pairing code and role under the PAKE key, so the
+// mailbox cannot substitute its own ICE credentials.
 type iceAuthMessage struct {
 	Role  string `json:"role"`
 	Ufrag string `json:"ufrag"`
@@ -46,12 +50,17 @@ type iceAuthMessage struct {
 	MAC   string `json:"mac"`
 }
 
+// iceCandidatesMessage carries a batch of SDP candidate strings, MAC'd the
+// same way as iceAuthMessage.
 type iceCandidatesMessage struct {
 	Role       string   `json:"role"`
 	Candidates []string `json:"candidates"`
 	MAC        string   `json:"mac"`
 }
 
+// iceQUICSession is a QUIC connection running over the ICE-selected pair.
+// initiated is true for the side that dialed (the sender), and cleanup
+// releases the QUIC transport, packet adapter, and ICE agent together.
 type iceQUICSession struct {
 	conn      *quic.Conn
 	initiated bool
@@ -59,25 +68,33 @@ type iceQUICSession struct {
 	cleanup   func()
 }
 
+// icePacketConn adapts the connected *ice.Conn to net.PacketConn so quic-go
+// can run on top of it. The ICE conn has exactly one remote, so every read
+// reports it and writes elsewhere are refused.
 type icePacketConn struct {
 	conn *ice.Conn
 }
 
+// iceResourceCloser is anything newICEQUICCleanup can close.
 type iceResourceCloser interface {
 	Close() error
 }
 
+// iceURLSet is the parsed STUN/TURN server list handed to the ICE agent, with
+// flags recording which kinds survived parsing.
 type iceURLSet struct {
 	urls    []*pionstun.URI
 	hasSTUN bool
 	hasTURN bool
 }
 
+// ReadFrom reads one datagram and attributes it to the selected remote.
 func (p *icePacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	n, err := p.conn.Read(b)
 	return n, p.conn.RemoteAddr(), err
 }
 
+// WriteTo sends b to the selected remote, rejecting any other address.
 func (p *icePacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 	remote := p.conn.RemoteAddr()
 	if addr != nil && remote != nil && addr.String() != remote.String() {
@@ -86,34 +103,45 @@ func (p *icePacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 	return p.conn.Write(b)
 }
 
+// Close closes the underlying ICE connection.
 func (p *icePacketConn) Close() error {
 	return p.conn.Close()
 }
 
+// LocalAddr returns the local address of the selected candidate pair.
 func (p *icePacketConn) LocalAddr() net.Addr {
 	return p.conn.LocalAddr()
 }
 
+// SetDeadline sets read and write deadlines on the ICE connection.
 func (p *icePacketConn) SetDeadline(t time.Time) error {
 	return p.conn.SetDeadline(t)
 }
 
+// SetReadDeadline sets the read deadline on the ICE connection.
 func (p *icePacketConn) SetReadDeadline(t time.Time) error {
 	return p.conn.SetReadDeadline(t)
 }
 
+// SetWriteDeadline sets the write deadline on the ICE connection.
 func (p *icePacketConn) SetWriteDeadline(t time.Time) error {
 	return p.conn.SetWriteDeadline(t)
 }
 
+// SetReadBuffer is a no-op. quic-go tries to enlarge socket buffers when this
+// method exists; Pion owns the real socket, so reporting success keeps quic-go
+// from warning about a buffer it cannot reach.
 func (p *icePacketConn) SetReadBuffer(n int) error {
 	return nil
 }
 
+// SetWriteBuffer is a no-op for the same reason as SetReadBuffer.
 func (p *icePacketConn) SetWriteBuffer(n int) error {
 	return nil
 }
 
+// newICEQUICCleanup returns an idempotent closer that tears down the stack
+// top-down: packet adapter, QUIC transport, then the ICE agent beneath them.
 func newICEQUICCleanup(packet, transport, agent iceResourceCloser) func() {
 	var once sync.Once
 	return func() {
@@ -127,6 +155,8 @@ func newICEQUICCleanup(packet, transport, agent iceResourceCloser) func() {
 	}
 }
 
+// peerSupportsFeature reports whether the peer advertised feature in its
+// metadata, ignoring case.
 func peerSupportsFeature(info rendezvous.SelfInfo, feature string) bool {
 	for _, v := range info.Features {
 		if strings.EqualFold(v, feature) {
@@ -136,6 +166,8 @@ func peerSupportsFeature(info rendezvous.SelfInfo, feature string) bool {
 	return false
 }
 
+// boundedDuration clamps value to [floor, ceil]. A non-positive value means
+// "no preference" and yields ceil.
 func boundedDuration(value, floor, ceil time.Duration) time.Duration {
 	if value <= 0 {
 		value = ceil
@@ -149,6 +181,9 @@ func boundedDuration(value, floor, ceil time.Duration) time.Duration {
 	return value
 }
 
+// buildICEURLs parses STUN and TURN servers into Pion URIs. Bare host:port
+// STUN entries get a stun: scheme. Unparseable entries are logged with
+// credentials redacted and skipped, so one bad server never blocks ICE.
 func buildICEURLs(stunServers, turnServers []string, rep Reporter) iceURLSet {
 	out := iceURLSet{
 		urls: make([]*pionstun.URI, 0, len(stunServers)+len(turnServers)),
@@ -190,6 +225,10 @@ func buildICEURLs(stunServers, turnServers []string, rep Reporter) iceURLSet {
 	return out
 }
 
+// parseTURNURI accepts turn[s]:[//]user:pass@host:port[?transport=...].
+// Pion's parser does not read userinfo, so credentials are split off here
+// (at the last '@', since passwords may contain one), percent-decoded, and
+// attached to the parsed endpoint. Credentials are mandatory.
 func parseTURNURI(raw string) (*pionstun.URI, error) {
 	raw = strings.TrimSpace(raw)
 	lower := strings.ToLower(raw)
@@ -785,15 +824,14 @@ func attemptICEQUICSession(
 	}
 	packetConn := &icePacketConn{conn: iceConn}
 
-	serverTLS, err := selfSignedTLS()
+	serverTLS, err := newQUICServerTLS(alpn)
 	if err != nil {
 		_ = agent.Close()
 		return nil, err
 	}
-	serverTLS.NextProtos = []string{alpn}
 	// ICE credentials and the following PAKE proof authenticate the peer; the
 	// short-lived QUIC TLS certificate provides only transport encryption.
-	clientTLS := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{alpn}} // #nosec G402 -- PAKE authenticates the selected peer.
+	clientTLS := newQUICClientTLS(alpn)
 	quicConf := &quic.Config{
 		KeepAlivePeriod:      15 * time.Second,
 		MaxIdleTimeout:       cfg.IdleTimeout,

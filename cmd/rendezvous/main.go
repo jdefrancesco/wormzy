@@ -15,6 +15,8 @@ import (
 	"github.com/jdefrancesco/wormzy/internal/rendezvous"
 )
 
+// main runs the legacy TCP rendezvous server until interrupted. Without
+// -tlscert and -tlskey it listens in plaintext.
 func main() {
 	addr := flag.String("addr", ":9999", "listen address")
 	tlsCert := flag.String("tlscert", "", "TLS certificate file (PEM)")

@@ -11,6 +11,7 @@ import (
 	"time"
 )
 
+// mailboxEndpointKind says which mailbox client an endpoint needs.
 type mailboxEndpointKind uint8
 
 const (
@@ -113,6 +114,7 @@ func newHTTPClient(timeout time.Duration) *http.Client {
 		timeout = 120 * time.Second
 	}
 	return &http.Client{
-		Timeout: timeout,
+		Timeout:   timeout,
+		Transport: newMailboxTransport(),
 	}
 }

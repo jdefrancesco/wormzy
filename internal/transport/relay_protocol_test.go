@@ -200,14 +200,14 @@ func TestDecodeRelayReadyRequiresOneBoundedReadyMessage(t *testing.T) {
 	}
 }
 
-// TestRelayV2UsesDedicatedALPN verifies old relay servers cannot accidentally
-// accept the incompatible opaque-session registration format.
-func TestRelayV2UsesDedicatedALPN(t *testing.T) {
+// TestRelayUsesDedicatedVersionedALPN verifies relay servers from another
+// protocol generation cannot accept this client's registration format.
+func TestRelayUsesDedicatedVersionedALPN(t *testing.T) {
 	if relayALPN == alpn {
-		t.Fatal("relay v2 must not reuse the direct transport ALPN")
+		t.Fatal("relay must not reuse the direct transport ALPN")
 	}
-	if !strings.Contains(relayALPN, "relay-2") {
-		t.Fatalf("relay ALPN %q does not identify protocol v2", relayALPN)
+	if !strings.HasSuffix(relayALPN, "relay-3") || !strings.HasSuffix(alpn, "-3") {
+		t.Fatalf("ALPNs %q and %q do not identify protocol v3", alpn, relayALPN)
 	}
 }
 

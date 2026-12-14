@@ -18,26 +18,43 @@ import (
 )
 
 const (
-	relayALPN             = "p2p-wormzy-relay-2"
-	relayTokenLabel       = "wormzy-relay-token-v2" // #nosec G101 -- public HMAC domain-separation label, not a credential.
-	relaySessionIDLabel   = "wormzy-relay-session-id-v2"
+	relayALPN             = "p2p-wormzy-relay-3"
+	relayTokenLabel       = "wormzy-relay-token-v3" // #nosec G101 -- public HMAC domain-separation label, not a credential.
+	relaySessionIDLabel   = "wormzy-relay-session-id-v3"
 	maxRelayHelloSize     = 1024
 	maxRelayReadySize     = 256
 	relayIdentifierLength = sha256.Size
+
+	// quicCryptoErrorBase offsets TLS alerts inside QUIC transport error
+	// codes (RFC 9001 section 4.8).
+	quicCryptoErrorBase           = 0x100
+	tlsAlertHandshakeFailure      = tls.AlertError(40)
+	tlsAlertNoApplicationProtocol = tls.AlertError(120)
 )
 
+// errRelayProtocolMismatch means the relay refused this client's protocol
+// version or TLS policy, usually because it runs an older Wormzy.
+var errRelayProtocolMismatch = errors.New("relay server runs a different Wormzy protocol version; upgrade the relay")
+
+// relayHello registers a client with the relay. Session and Token are
+// hex-encoded HMACs of the PAKE key under separate labels: Session lets the
+// relay match the pair, and equal Tokens show both clients derived the same
+// key. Neither reveals the pairing code or the mailbox session ID.
 type relayHello struct {
 	Session string `json:"session"`
 	Token   string `json:"token"`
 	Role    string `json:"role"`
 }
 
+// relayWriteStream is the subset of a QUIC send stream used for relay
+// control frames; tests substitute it to simulate stalls.
 type relayWriteStream interface {
 	io.WriteCloser
 	SetWriteDeadline(time.Time) error
 	CancelWrite(quic.StreamErrorCode)
 }
 
+// relayIPResolver resolves the relay host; tests inject fixed answers.
 type relayIPResolver interface {
 	LookupIPAddr(context.Context, string) ([]net.IPAddr, error)
 }
@@ -75,7 +92,7 @@ func dialRelay(ctx context.Context, addr string, cfg Config) (*quic.Conn, *quic.
 	transport := &quic.Transport{Conn: udpConn}
 	// The custom relay is not trusted for peer identity; the PAKE-derived relay
 	// registration and pre-race key confirmation authenticate the remote peer.
-	tlsConf := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{relayALPN}} // #nosec G402 -- end-to-end PAKE authentication follows.
+	tlsConf := newQUICClientTLS(relayALPN)
 	quicConf := &quic.Config{
 		KeepAlivePeriod:      15 * time.Second,
 		MaxIdleTimeout:       cfg.IdleTimeout,
@@ -84,9 +101,24 @@ func dialRelay(ctx context.Context, addr string, cfg Config) (*quic.Conn, *quic.
 	conn, err := transport.Dial(ctx, udpAddr, tlsConf, quicConf)
 	if err != nil {
 		_ = udpConn.Close()
-		return nil, nil, err
+		return nil, nil, explainRelayDialError(err)
 	}
 	return conn, transport, nil
+}
+
+// explainRelayDialError turns a TLS refusal from a relay running another
+// protocol generation into an actionable message.
+func explainRelayDialError(err error) error {
+	var transportErr *quic.TransportError
+	if !errors.As(err, &transportErr) || !transportErr.ErrorCode.IsCryptoError() {
+		return err
+	}
+	switch tls.AlertError(transportErr.ErrorCode - quicCryptoErrorBase) { // #nosec G115 -- IsCryptoError bounds the code to 0x100-0x1ff.
+	case tlsAlertNoApplicationProtocol, tlsAlertHandshakeFailure:
+		return fmt.Errorf("%w: %v", errRelayProtocolMismatch, err)
+	default:
+		return err
+	}
 }
 
 // resolveRelayUDPAddr resolves a relay hostname with caller cancellation so a

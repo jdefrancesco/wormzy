@@ -58,9 +58,12 @@ func TestTransferRecovery_Authentication(t *testing.T) {
 			}
 		})
 	}
-	recoveryKey := deriveRelayRecoveryKey(key)
+	recoveryKey, err := deriveRelayRecoveryKey(key)
+	if err != nil {
+		t.Fatalf("deriveRelayRecoveryKey: %v", err)
+	}
 	if len(recoveryKey) != 32 || bytes.Equal(key, recoveryKey) {
-		t.Fatal("relay recovery key was not separated from the file key")
+		t.Fatal("relay recovery key was not separated from the session key")
 	}
 	if deriveRelaySessionID(key) == deriveRelaySessionID(recoveryKey) {
 		t.Fatal("restart reused the initial relay identity")

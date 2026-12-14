@@ -1,3 +1,8 @@
+// Command dashboard is the operator console for a Wormzy deployment. It reads
+// session, service-heartbeat, and control state from the mailbox's Redis and
+// lets an operator drain new sessions or remove a stuck one. Redis access is
+// the authorization boundary: anyone who can run this against the instance
+// can take those actions.
 package main
 
 import (
@@ -18,6 +23,7 @@ import (
 	"github.com/jdefrancesco/wormzy/internal/transport"
 )
 
+// main parses flags, connects the metrics collector, and runs the console.
 func main() {
 	var (
 		redisURL = flag.String("redis", defaultRedisURL(), "redis URL (rediss://user:pass@host:port)")
@@ -50,6 +56,9 @@ func main() {
 	}
 }
 
+// defaultRedisURL picks the Redis URL from the environment, in order:
+// WORMZY_METRICS_REDIS, WORMZY_REDIS_URL, then WORMZY_RELAY_URL if it is a
+// redis URL. Empty means the operator must pass -redis.
 func defaultRedisURL() string {
 	if v := os.Getenv("WORMZY_METRICS_REDIS"); v != "" {
 		return v
@@ -63,6 +72,9 @@ func defaultRedisURL() string {
 	return ""
 }
 
+// dashboardModel is the console state. pending holds an operator action
+// awaiting y/n confirmation, and controlBusy blocks further input while one
+// is being applied.
 type dashboardModel struct {
 	collector *transport.MetricsCollector
 	refresh   time.Duration
@@ -82,6 +94,7 @@ type dashboardModel struct {
 	notice          string
 }
 
+// controlKind names an operator action.
 type controlKind string
 
 const (
@@ -89,6 +102,9 @@ const (
 	controlTerminate controlKind = "terminate"
 )
 
+// controlAction is an operator action awaiting confirmation. code is the
+// opaque session ID to act on; label is the display alias shown to the
+// operator.
 type controlAction struct {
 	kind     controlKind
 	code     string
@@ -96,6 +112,7 @@ type controlAction struct {
 	draining bool
 }
 
+// newDashboardModel returns a model that starts loading in verbose mode.
 func newDashboardModel(collector *transport.MetricsCollector, refresh time.Duration) dashboardModel {
 	if refresh <= 0 {
 		refresh = 5 * time.Second
@@ -108,10 +125,14 @@ func newDashboardModel(collector *transport.MetricsCollector, refresh time.Durat
 	}
 }
 
+// Init starts the first fetch and the refresh ticker.
 func (m dashboardModel) Init() tea.Cmd {
 	return tea.Batch(fetchMetricsCmd(m.collector), tickCmd(m.refresh))
 }
 
+// Update handles keys, fetch results, and ticks. Destructive keys (x, d)
+// only stage an action; it runs after the operator confirms with y. Ticks
+// skip a fetch while one is in flight so slow Redis never queues requests.
 func (m dashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -269,21 +290,26 @@ func renderDashboardPanel(style lipgloss.Style, body string, width int) string {
 	return style.Width(width - style.GetHorizontalBorderSize()).Render(body)
 }
 
+// metricsMsg delivers a successful metrics snapshot.
 type metricsMsg struct {
 	metrics *transport.RelayMetrics
 }
 
+// errMsg delivers a failed metrics fetch.
 type errMsg struct {
 	err error
 }
 
+// tickMsg fires on each refresh interval.
 type tickMsg struct{}
 
+// controlMsg reports the result of an operator action.
 type controlMsg struct {
 	message string
 	err     error
 }
 
+// fetchMetricsCmd collects one snapshot with a 5s timeout.
 func fetchMetricsCmd(mc *transport.MetricsCollector) tea.Cmd {
 	return func() tea.Msg {
 		if mc == nil {
@@ -299,12 +325,14 @@ func fetchMetricsCmd(mc *transport.MetricsCollector) tea.Cmd {
 	}
 }
 
+// tickCmd schedules the next refresh tick.
 func tickCmd(interval time.Duration) tea.Cmd {
 	return tea.Tick(interval, func(time.Time) tea.Msg {
 		return tickMsg{}
 	})
 }
 
+// executeControlCmd applies a confirmed operator action with a 5s timeout.
 func executeControlCmd(mc *transport.MetricsCollector, action controlAction) tea.Cmd {
 	return func() tea.Msg {
 		if mc == nil {
@@ -455,6 +483,8 @@ func renderSummary(metrics *transport.RelayMetrics, loading bool, verbose bool, 
 	return renderDashboardPanel(bubbleBoxStyle, strings.Join(lines, "\n"), width)
 }
 
+// renderP2PIndicator grades the direct-connection success rate (percent)
+// so operators can spot NAT traversal regressions at a glance.
 func renderP2PIndicator(rate float64, total int) string {
 	if total == 0 {
 		return subtleStyle.Render("No completed transfers yet")
@@ -565,6 +595,7 @@ func renderControlPanel(metrics *transport.RelayMetrics, pending *controlAction,
 	return renderDashboardPanel(bubbleBoxStyle, strings.Join(lines, "\n"), width)
 }
 
+// columnLabel names the trailing time column of a session table.
 func columnLabel(showTTL bool) string {
 	if showTTL {
 		return "TTL left"
@@ -572,6 +603,8 @@ func columnLabel(showTTL bool) string {
 	return "Updated"
 }
 
+// renderSessionRow formats one session as a table row. Every field comes
+// from client-reported data, so it is sanitized before display.
 func renderSessionRow(sess transport.SessionSnapshot, ref time.Time, showTTL bool, verbose bool) string {
 	code := truncateMiddle(safeTerminalText(sess.Code), 24)
 	state := prettifyState(safeTerminalText(sess.State))
@@ -665,6 +698,8 @@ func renderDebugPanel(metrics *transport.RelayMetrics, verbose bool, width int) 
 	return renderDashboardPanel(bubbleBoxStyle, body, width)
 }
 
+// summarizeCountMap renders the top limit buckets as key=count, highest
+// count first and ties broken by key so output is stable between refreshes.
 func summarizeCountMap(counts map[string]int, limit int) string {
 	if len(counts) == 0 {
 		return subtleStyle.Render("(none)")
@@ -699,6 +734,8 @@ func summarizeCountMap(counts map[string]int, limit int) string {
 	return strings.Join(parts, ", ")
 }
 
+// renderFailureRow formats a failed session with its candidate, direct
+// outcome, and sanitized error.
 func renderFailureRow(sess transport.SessionSnapshot, ref time.Time, verbose bool) string {
 	when := humanDuration(sessionTrailing(sess, ref, false))
 	code := truncateMiddle(safeTerminalText(sess.Code), 24)
@@ -738,6 +775,8 @@ func renderFailureRow(sess transport.SessionSnapshot, ref time.Time, verbose boo
 	)
 }
 
+// truncateMiddle shortens v to max bytes by eliding its middle, keeping both
+// ends (which make IDs and errors recognizable).
 func truncateMiddle(v string, max int) string {
 	if max <= 0 || len(v) <= max {
 		return v
@@ -750,6 +789,8 @@ func truncateMiddle(v string, max int) string {
 	return v[:head] + "..." + v[len(v)-tail:]
 }
 
+// sessionTrailing returns the remaining TTL or the age since last update,
+// measured against the snapshot time ref so rows agree with each other.
 func sessionTrailing(sess transport.SessionSnapshot, ref time.Time, showTTL bool) time.Duration {
 	if showTTL {
 		return sess.TTLRemaining
@@ -768,6 +809,9 @@ func renderErrorPanel(err error, width int) string {
 	return renderDashboardPanel(errorBoxStyle, errorStyle.Render("Relay metrics error")+"\n"+safeTerminalText(err.Error()), width)
 }
 
+// safeTerminalText strips control and Unicode format characters. That
+// covers ANSI escapes and bidi overrides, so text from Redis cannot rewrite
+// the operator's terminal or disguise itself.
 func safeTerminalText(value string) string {
 	return strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) || unicode.In(r, unicode.Cf) {
@@ -777,6 +821,7 @@ func safeTerminalText(value string) string {
 	}, value)
 }
 
+// renderFooter shows the refresh time, mode, and key hints.
 func renderFooter(updated time.Time, loading bool, verbose bool) string {
 	status := fmt.Sprintf("Last updated %s", updated.Format(time.RFC3339))
 	if loading {
@@ -850,14 +895,17 @@ func renderHelp(width int) string {
 	return renderDashboardPanel(bubbleBoxStyle, strings.Join(help, "\n"), width)
 }
 
+// summaryValue renders a count in the summary value style.
 func summaryValue(v int) string {
 	return summaryValueStyle.Render(fmt.Sprintf("%d", v))
 }
 
+// summaryBytes renders a byte total in the summary value style.
 func summaryBytes(v int64) string {
 	return summaryValueStyle.Render(formatBytes(v))
 }
 
+// stateStyle colors a final session state; other states render subtly.
 func stateStyle(state string) string {
 	switch strings.ToLower(state) {
 	case "p2p":
@@ -871,6 +919,7 @@ func stateStyle(state string) string {
 	}
 }
 
+// prettifyState title-cases a session state for display.
 func prettifyState(state string) string {
 	switch strings.ToLower(state) {
 	case "p2p":
@@ -890,6 +939,7 @@ func prettifyState(state string) string {
 	return strings.Join(parts, " ")
 }
 
+// humanDuration renders d compactly at two-unit precision (1d02h, 3m07s).
 func humanDuration(d time.Duration) string {
 	if d < 0 {
 		d = 0
@@ -913,6 +963,7 @@ func humanDuration(d time.Duration) string {
 	}
 }
 
+// formatBytes renders b using binary (KiB, MiB, ...) units.
 func formatBytes(b int64) string {
 	const unit = 1024
 	if b < unit {

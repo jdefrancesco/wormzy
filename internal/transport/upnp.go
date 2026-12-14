@@ -22,6 +22,9 @@ const (
 	upnpProtocolUDP             = "UDP"
 )
 
+// upnpPortMapper is the subset of an IGD WANIPConnection/WANPPPConnection
+// client Wormzy uses. Parameter names follow the UPnP spec; tests supply
+// fakes.
 type upnpPortMapper interface {
 	AddPortMappingCtx(
 		ctx context.Context,
@@ -57,6 +60,9 @@ type discoveredUPnPPortMapper struct {
 	localIP net.IP
 }
 
+// upnpMapping is a UDP port forward Wormzy created on the router. The random
+// description marks it as ours, so Close never deletes a mapping another
+// application has since taken over on the same port.
 type upnpMapping struct {
 	client       upnpPortMapper
 	externalAddr string
@@ -238,6 +244,8 @@ func mapUPnPPort(
 			firstErr = rememberFirstErr(firstErr, fmt.Errorf("UPnP returned unusable external IP %q", externalIPText))
 			continue
 		}
+		// A mismatch with STUN usually means another NAT (often CGNAT) sits
+		// beyond this router, so a mapping here would not be reachable.
 		publicHint := publicIPv4Hint(publicAddr, internalIP)
 		if publicHint != nil && !externalIP.Equal(publicHint) {
 			firstErr = rememberFirstErr(
@@ -354,6 +362,9 @@ func newUPnPMappingDescription() (string, error) {
 	return upnpDescriptionPrefix + base64.RawURLEncoding.EncodeToString(nonce[:]), nil
 }
 
+// publicIPv4Hint extracts the STUN-observed public IPv4 from addr for
+// cross-checking the router. It returns nil when STUN gave nothing usable or
+// only echoed our own LAN address, meaning there is nothing to compare.
 func publicIPv4Hint(addr string, internalIP net.IP) net.IP {
 	ip := parseAddrIPv4(addr)
 	if ip == nil || ip.Equal(internalIP) || !isUsableExternalIPv4(ip) {
@@ -362,6 +373,8 @@ func publicIPv4Hint(addr string, internalIP net.IP) net.IP {
 	return ip
 }
 
+// usableExternalIPv4 parses the router-reported external IP and rejects
+// anything that is not public, such as a private WAN address under CGNAT.
 func usableExternalIPv4(raw string) net.IP {
 	ip := net.ParseIP(raw).To4()
 	if ip == nil || !isUsableExternalIPv4(ip) {
@@ -370,6 +383,7 @@ func usableExternalIPv4(raw string) net.IP {
 	return ip
 }
 
+// parseAddrIPv4 returns the IPv4 host of a host:port string, or nil.
 func parseAddrIPv4(addr string) net.IP {
 	host := hostPart(addr)
 	if host == "" {
@@ -389,27 +403,29 @@ func isUsableExternalIPv4(ip net.IP) bool {
 	}
 	// Reject IPv4 ranges that are not ordinary Internet-routable destinations.
 	switch {
-	case ip[0] == 0:
+	case ip[0] == 0: // RFC 1122 "this network".
 		return false
 	case ip[0] == 100 && ip[1]&0xc0 == 64: // RFC 6598 shared address space.
 		return false
-	case ip[0] == 192 && ip[1] == 0 && (ip[2] == 0 || ip[2] == 2):
+	case ip[0] == 192 && ip[1] == 0 && (ip[2] == 0 || ip[2] == 2): // IETF assignments, TEST-NET-1.
 		return false
-	case ip[0] == 192 && ip[1] == 88 && ip[2] == 99:
+	case ip[0] == 192 && ip[1] == 88 && ip[2] == 99: // Deprecated 6to4 relay anycast.
 		return false
-	case ip[0] == 198 && (ip[1] == 18 || ip[1] == 19):
+	case ip[0] == 198 && (ip[1] == 18 || ip[1] == 19): // RFC 2544 benchmarking.
 		return false
-	case ip[0] == 198 && ip[1] == 51 && ip[2] == 100:
+	case ip[0] == 198 && ip[1] == 51 && ip[2] == 100: // TEST-NET-2.
 		return false
-	case ip[0] == 203 && ip[1] == 0 && ip[2] == 113:
+	case ip[0] == 203 && ip[1] == 0 && ip[2] == 113: // TEST-NET-3.
 		return false
-	case ip[0] >= 224:
+	case ip[0] >= 224: // Multicast and reserved.
 		return false
 	default:
 		return true
 	}
 }
 
+// upnpLeaseSeconds converts lease to whole seconds for the IGD request. The
+// result is never 0, because many routers treat a 0 lease as permanent.
 func upnpLeaseSeconds(lease time.Duration) uint32 {
 	if lease <= 0 {
 		lease = defaultUPnPLease
@@ -424,6 +440,10 @@ func upnpLeaseSeconds(lease time.Duration) uint32 {
 	return uint32(seconds)
 }
 
+// upnpExternalPortCandidates lists external ports to try: the internal port
+// first, so the mapping is symmetric, then up to eight deterministic
+// alternates spread over the dynamic range 49152-65535 (stepping by the
+// prime 9973) in case another host already holds it.
 func upnpExternalPortCandidates(internalPort uint16) []uint16 {
 	out := []uint16{internalPort}
 	seen := map[uint16]bool{internalPort: true}
@@ -438,6 +458,8 @@ func upnpExternalPortCandidates(internalPort uint16) []uint16 {
 	return out
 }
 
+// rememberFirstErr keeps the earliest error across retries; it is usually
+// the most informative.
 func rememberFirstErr(first, next error) error {
 	if first != nil {
 		return first

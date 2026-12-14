@@ -37,6 +37,8 @@ func progressiveUPnPSyncTimeout(cfg Config) time.Duration {
 	return upnpFallbackDelay + upnpTimeout(cfg.HandshakeTimeout) + progressiveUPnPSyncMargin
 }
 
+// upnpFallbackStatus is the outcome of the delayed UPnP attempt, shared
+// with the peer so both know whether a mapped candidate is coming.
 type upnpFallbackStatus string
 
 const (
@@ -45,12 +47,16 @@ const (
 	upnpFallbackDisabled upnpFallbackStatus = "disabled"
 )
 
+// upnpFallbackResult carries a completed UPnP attempt; mapping is set only
+// when status is upnpFallbackMapped.
 type upnpFallbackResult struct {
 	mapping *upnpMapping
 	status  upnpFallbackStatus
 	err     error
 }
 
+// delayedUPnPAttempt is a UPnP mapping running in the background while ICE
+// proceeds. The first wait caches outcome; cancel stops it if ICE wins.
 type delayedUPnPAttempt struct {
 	cancel  context.CancelFunc
 	result  <-chan upnpFallbackResult
@@ -58,6 +64,9 @@ type delayedUPnPAttempt struct {
 	outcome upnpFallbackResult
 }
 
+// legacyCandidatesReadyMessage tells the peer we have finished refreshing
+// candidates after ICE failed. Digest commits to the refreshed snapshot and
+// MAC binds it, the role, and the UPnP status under the PAKE key.
 type legacyCandidatesReadyMessage struct {
 	Role   string             `json:"role"`
 	UPnP   upnpFallbackStatus `json:"upnp"`
@@ -65,32 +74,65 @@ type legacyCandidatesReadyMessage struct {
 	MAC    string             `json:"mac"`
 }
 
-// claimPairingCode creates or validates the local PAKE secret, publishes it to
-// the user, and gives the mailbox only its opaque routing identifier.
+// maxNameplateAttempts bounds how many fresh codes a sender tries when its
+// randomly chosen nameplate is already taken on the mailbox.
+const maxNameplateAttempts = 5
+
+// claimPairingCode creates or validates the local pairing code, claims its
+// public nameplate on the mailbox, and only then shows the code, so users
+// never see a code that failed to claim. A generated code whose nameplate is
+// taken is replaced with a fresh one; a code the user chose is not.
 func claimPairingCode(ctx context.Context, cfg Config, rep Reporter, mb mailbox) (string, error) {
 	code, err := normalizeConfiguredPairingCode(cfg.Mode, cfg.Code)
 	if err != nil {
 		return "", fmt.Errorf("invalid pairing code: %w", err)
 	}
-	sessionID, err := deriveMailboxSessionID(code)
-	if err != nil {
-		return "", fmt.Errorf("derive mailbox session ID: %w", err)
+	isGenerated := strings.TrimSpace(cfg.Code) == ""
+	for attempt := 1; ; attempt++ {
+		err := claimMailboxSession(ctx, rep, mb, code)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, errNameplateInUse) {
+			return "", friendlyRendezvousErr(err)
+		}
+		if !isGenerated {
+			return "", errors.New("that code's number is in use on the mailbox; get a fresh code with `wormzy code` or leave out --code")
+		}
+		if attempt >= maxNameplateAttempts {
+			return "", errors.New("the mailbox has no free code numbers right now; try again shortly")
+		}
+		if code, err = rendezvous.GenerateCode(); err != nil {
+			return "", fmt.Errorf("generate pairing code: %w", err)
+		}
 	}
 	if rep != nil {
 		rep.Stage(StageRendezvous, StageStateRunning, "code "+code)
-		rep.Logf("rendezvous claiming opaque session")
+	}
+	return code, nil
+}
+
+// claimMailboxSession registers this role on the session routed by the
+// code's public nameplate.
+func claimMailboxSession(ctx context.Context, rep Reporter, mb mailbox, code string) error {
+	sessionID, err := deriveMailboxSessionID(code)
+	if err != nil {
+		return fmt.Errorf("derive mailbox session ID: %w", err)
+	}
+	if rep != nil {
+		rep.Logf("rendezvous claiming nameplate session")
 	}
 	claimedID, err := mb.Claim(ctx, sessionID)
 	if err != nil {
-		return "", friendlyRendezvousErr(err)
+		return err
 	}
 	if claimedID != sessionID {
-		return "", errors.New("rendezvous returned an unexpected session identifier")
+		return errors.New("rendezvous returned an unexpected session identifier")
 	}
 	if rep != nil {
-		rep.Logf("rendezvous claimed opaque session")
+		rep.Logf("rendezvous claimed nameplate session")
 	}
-	return code, nil
+	return nil
 }
 
 // attemptUPnPAfter waits for a fallback trigger before invoking the mapper.

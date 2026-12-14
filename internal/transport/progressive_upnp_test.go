@@ -19,6 +19,8 @@ import (
 
 type progressiveTestMailbox struct {
 	claimCode string
+	claimErrs []error
+	claims    int
 	requested string
 	events    []string
 	claimHook func()
@@ -34,6 +36,12 @@ func (m *progressiveTestMailbox) Claim(_ context.Context, requested string) (str
 	}
 	m.events = append(m.events, "claim")
 	m.requested = requested
+	m.claims++
+	if len(m.claimErrs) > 0 {
+		err := m.claimErrs[0]
+		m.claimErrs = m.claimErrs[1:]
+		return "", err
+	}
 	if m.claimCode == "" {
 		return requested, nil
 	}
@@ -98,7 +106,8 @@ func (r *orderedReporter) Stage(_ Stage, _ StageState, detail string) {
 	r.record(detail)
 }
 
-// TestClaimPairingCode_ReportsAssignedCode verifies code publication at claim time.
+// TestClaimPairingCode_ReportsAssignedCode verifies the code is shown only
+// after its nameplate was claimed, so users never see a dead code.
 func TestClaimPairingCode_ReportsAssignedCode(t *testing.T) {
 	reporter := &orderedReporter{}
 	mbox := &progressiveTestMailbox{claimHook: func() { reporter.record("mailbox claim") }}
@@ -117,7 +126,7 @@ func TestClaimPairingCode_ReportsAssignedCode(t *testing.T) {
 	if mbox.requested != wantSessionID {
 		t.Fatalf("mailbox received %q; want opaque ID %q", mbox.requested, wantSessionID)
 	}
-	if !reflect.DeepEqual(reporter.events, []string{"code " + testPairingCode, "mailbox claim"}) {
+	if !reflect.DeepEqual(reporter.events, []string{"mailbox claim", "code " + testPairingCode}) {
 		t.Fatalf("stage details = %v", reporter.events)
 	}
 	for _, line := range reporter.logs {
@@ -454,11 +463,12 @@ func TestMergeUPnPFallbackPeer_RequiresMappedPublicUDP(t *testing.T) {
 	}
 }
 
-// TestConfigValidate_SendDirectory verifies direct transport callers cannot claim a session for a directory.
+// TestConfigValidate_SendDirectory verifies folders and regular files are
+// accepted while special files are rejected before a code is claimed.
 func TestConfigValidate_SendDirectory(t *testing.T) {
 	dir := t.TempDir()
-	if err := (Config{Mode: "send", FilePath: dir}).validate(); err == nil || !strings.Contains(err.Error(), "directory") {
-		t.Fatalf("validate directory error = %v; want directory rejection", err)
+	if err := (Config{Mode: "send", FilePath: dir}).validate(); err != nil {
+		t.Fatalf("validate folder: %v", err)
 	}
 
 	file := filepath.Join(t.TempDir(), "payload.bin")
@@ -484,4 +494,59 @@ func hasCandidate(candidates []rendezvous.Candidate, typ, addr string) bool {
 		}
 	}
 	return false
+}
+
+// TestClaimPairingCode_NameplateCollision verifies a generated code is
+// replaced when its nameplate is taken, a code the user chose is not, and
+// retries are bounded. Exactly one code is shown on success and none on failure.
+func TestClaimPairingCode_NameplateCollision(t *testing.T) {
+	collisions := func(n int) []error {
+		errs := make([]error, n)
+		for i := range errs {
+			errs[i] = errNameplateInUse
+		}
+		return errs
+	}
+	tests := []struct {
+		name       string
+		code       string
+		claimErrs  []error
+		wantErr    string
+		wantClaims int
+	}{
+		{name: "generated code retries", claimErrs: collisions(2), wantClaims: 3},
+		{name: "chosen code does not retry", code: testPairingCode, claimErrs: collisions(1), wantErr: "wormzy code", wantClaims: 1},
+		{name: "retries are bounded", claimErrs: collisions(maxNameplateAttempts), wantErr: "no free code numbers", wantClaims: maxNameplateAttempts},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reporter := &orderedReporter{}
+			mbox := &progressiveTestMailbox{claimErrs: tt.claimErrs}
+			code, err := claimPairingCode(context.Background(), Config{Mode: "send", Code: tt.code}, reporter, mbox)
+			if mbox.claims != tt.wantClaims {
+				t.Fatalf("claims = %d; want %d", mbox.claims, tt.wantClaims)
+			}
+			shown := 0
+			for _, event := range reporter.events {
+				if strings.HasPrefix(event, "code ") {
+					shown++
+				}
+			}
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("error = %v; want it to mention %q", err, tt.wantErr)
+				}
+				if shown != 0 {
+					t.Fatalf("a code was shown despite the failed claim: %v", reporter.events)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("claimPairingCode: %v", err)
+			}
+			if shown != 1 || reporter.events[len(reporter.events)-1] != "code "+code {
+				t.Fatalf("stage events = %v; want exactly the final code %q", reporter.events, code)
+			}
+		})
+	}
 }

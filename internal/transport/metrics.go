@@ -153,7 +153,7 @@ func (mc *MetricsCollector) Collect(ctx context.Context) (*RelayMetrics, error) 
 	}
 	report.Services = services
 	var totalDuration time.Duration
-	pattern := fmt.Sprintf("%s:v2:sessions:*", mc.prefix)
+	pattern := fmt.Sprintf("%s:%s:sessions:*", mc.prefix, mailboxStoreVersion)
 	var cursor uint64
 	for {
 		keys, nextCursor, err := mc.client.Scan(ctx, cursor, pattern, 200).Result()
@@ -282,14 +282,18 @@ func metricsDurationFromMillis(milliseconds int64) time.Duration {
 	return time.Duration(milliseconds) * time.Millisecond
 }
 
+// controlKey is the Redis key holding operator controls.
 func (mc *MetricsCollector) controlKey() string {
 	return operatorControlKey(mc.prefix)
 }
 
+// serviceKey is the Redis key a service named name publishes its heartbeat
+// to; it must match ServiceTelemetry.serviceKey.
 func (mc *MetricsCollector) serviceKey(name string) string {
 	return fmt.Sprintf("%s:ops:services:%s", mc.prefix, name)
 }
 
+// collectControl reads the current operator controls for display.
 func (mc *MetricsCollector) collectControl(ctx context.Context) (OperatorControl, error) {
 	record, err := readOperatorControl(ctx, mc.client, mc.prefix)
 	if err != nil {
@@ -302,6 +306,9 @@ func (mc *MetricsCollector) collectControl(ctx context.Context) (OperatorControl
 	return control, nil
 }
 
+// collectServices reads the mailbox and relay heartbeats in one MGET. A
+// missing heartbeat still yields a named, offline snapshot so the dashboard
+// always shows both services.
 func (mc *MetricsCollector) collectServices(ctx context.Context, now time.Time) ([]ServiceSnapshot, error) {
 	names := []string{"mailbox", "relay"}
 	keys := make([]string, 0, len(names))
@@ -333,6 +340,8 @@ func (mc *MetricsCollector) collectServices(ctx context.Context, now time.Time) 
 	return services, nil
 }
 
+// serviceSnapshotFromRecord converts a heartbeat for display. A service is
+// online only if its last update is within serviceHeartbeatTTL.
 func serviceSnapshotFromRecord(record serviceTelemetryRecord, now time.Time) ServiceSnapshot {
 	started := time.Unix(record.StartedUnix, 0)
 	updated := time.Unix(record.UpdatedUnix, 0)
@@ -361,6 +370,7 @@ func serviceSnapshotFromRecord(record serviceTelemetryRecord, now time.Time) Ser
 	}
 }
 
+// sessionTTLs fetches the remaining Redis TTL of each key in one pipeline.
 func (mc *MetricsCollector) sessionTTLs(ctx context.Context, keys []string) ([]time.Duration, error) {
 	pipe := mc.client.Pipeline()
 	cmds := make([]*redis.DurationCmd, 0, len(keys))
@@ -402,8 +412,8 @@ func (mc *MetricsCollector) TerminateSession(ctx context.Context, sessionID stri
 	if !validMailboxSessionID(sessionID) {
 		return fmt.Errorf("invalid session identifier")
 	}
-	key := fmt.Sprintf("%s:v2:sessions:%s", mc.prefix, sessionID)
-	activeKey := fmt.Sprintf("%s:v2:active-sessions", mc.prefix)
+	key := fmt.Sprintf("%s:%s:sessions:%s", mc.prefix, mailboxStoreVersion, sessionID)
+	activeKey := fmt.Sprintf("%s:%s:active-sessions", mc.prefix, mailboxStoreVersion)
 	var deleteCommand *redis.IntCmd
 	_, err := mc.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 		deleteCommand = pipe.Del(ctx, key)
@@ -420,6 +430,8 @@ func (mc *MetricsCollector) TerminateSession(ctx context.Context, sessionID stri
 	return nil
 }
 
+// normalizeMetricsLabel lowercases and trims a label for aggregation,
+// substituting fallback when it is empty.
 func normalizeMetricsLabel(v, fallback string) string {
 	v = strings.TrimSpace(strings.ToLower(v))
 	if v == "" {
@@ -428,6 +440,10 @@ func normalizeMetricsLabel(v, fallback string) string {
 	return v
 }
 
+// normalizeMetricsError folds a free-form error into a short bucket for the
+// failure breakdown. Known cases get fixed names; otherwise the text before
+// the first ':' is kept (dropping wrapped detail such as addresses) and
+// capped at 64 bytes.
 func normalizeMetricsError(errMsg string) string {
 	msg := strings.TrimSpace(strings.ToLower(errMsg))
 	if msg == "" {
@@ -454,6 +470,9 @@ func normalizeMetricsError(errMsg string) string {
 	return msg
 }
 
+// snapshotFromSession converts a stored session for the dashboard. Reported
+// stats decide the final state (p2p, relay, or failed); without them the
+// state comes from which roles have registered.
 func snapshotFromSession(sess *rendezvousSession, now time.Time) SessionSnapshot {
 	var created time.Time
 	if sess.CreatedUnix > 0 {
@@ -519,6 +538,7 @@ func sessionDisplayAlias(sess *rendezvousSession) string {
 	return mailboxDiagnosticAlias(sess.Code, sess.Sender.CapabilityHash)
 }
 
+// sessionStateFromPeers names a session's progress before any stats exist.
 func sessionStateFromPeers(hasSender, hasReceiver bool) string {
 	switch {
 	case hasSender && hasReceiver:
@@ -532,6 +552,8 @@ func sessionStateFromPeers(hasSender, hasReceiver bool) string {
 	}
 }
 
+// bytesFromInterface unwraps an MGET reply value, which go-redis may return
+// as a string or []byte.
 func bytesFromInterface(v interface{}) ([]byte, error) {
 	switch val := v.(type) {
 	case string:

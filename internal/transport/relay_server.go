@@ -31,8 +31,10 @@ var (
 	errRelayPeerMismatch = errors.New("relay peer registration mismatch")
 )
 
-// RelayServer relays QUIC streams between paired clients that share a code+token.
-// Payloads stay Noise-encrypted end-to-end; the server only forwards bytes.
+// RelayServer relays QUIC streams between two clients that register with the
+// same PAKE-derived session ID and token under opposite roles. Payloads stay
+// Noise-encrypted end to end; the server only forwards bytes. Waiting and
+// live connections are capped globally and per source IP.
 type RelayServer struct {
 	Addr      string
 	Logger    *slog.Logger
@@ -54,6 +56,8 @@ type RelayServer struct {
 	pairingWait       time.Duration
 }
 
+// relayServerClient is one registered connection. paired closes when a
+// partner arrives, handing ownership of conn to the pairing goroutine.
 type relayServerClient struct {
 	conn     *quic.Conn
 	hello    relayHello
@@ -61,6 +65,8 @@ type relayServerClient struct {
 	paired   chan struct{}
 }
 
+// ListenAndServe binds Addr (default UDP port 3478) and serves relay clients
+// until ctx is cancelled.
 func (s *RelayServer) ListenAndServe(ctx context.Context) error {
 	addr := s.Addr
 	if addr == "" {
@@ -82,11 +88,10 @@ func (s *RelayServer) ListenAndServe(ctx context.Context) error {
 func (s *RelayServer) serve(ctx context.Context, udpConn *net.UDPConn) error {
 	defer udpConn.Close()
 
-	tlsConf, err := selfSignedTLS()
+	tlsConf, err := newQUICServerTLS(relayALPN)
 	if err != nil {
 		return err
 	}
-	tlsConf.NextProtos = []string{relayALPN}
 	quicConf := &quic.Config{
 		KeepAlivePeriod:       15 * time.Second,
 		MaxIdleTimeout:        2 * time.Minute,
@@ -115,6 +120,11 @@ func (s *RelayServer) serve(ctx context.Context, udpConn *net.UDPConn) error {
 	}
 }
 
+// handleConn runs one client from admission to teardown. The client must
+// send a bounded hello within relayRegistrationTimeout. The first peer of a
+// session parks here until it is paired or times out. The second peer's
+// goroutine owns the pair: it tells both sides the relay is ready, mirrors
+// their streams, and closes both on idle, lifetime expiry, or either closing.
 func (s *RelayServer) handleConn(ctx context.Context, conn *quic.Conn) {
 	s.Telemetry.ConnectionOpened()
 	defer s.Telemetry.ConnectionClosed()
@@ -280,6 +290,7 @@ func (s *RelayServer) releaseConnection(sourceIP string) {
 	}
 }
 
+// relayPair is two matched clients; a waited and b arrived second.
 type relayPair struct {
 	a *relayServerClient
 	b *relayServerClient
@@ -494,6 +505,8 @@ func proxyStream(a *quic.Stream, b *quic.Stream, telemetry *ServiceTelemetry, ac
 	_ = a.Close()
 }
 
+// relayActivityWriter wraps a stream so every forwarded write resets the
+// pair's idle timer. QUIC keepalives alone do not count as activity.
 type relayActivityWriter struct {
 	writer   io.Writer
 	activity chan<- struct{}
@@ -530,6 +543,7 @@ func resetRelayIdleTimer(timer *time.Timer, timeout time.Duration) {
 	timer.Reset(timeout)
 }
 
+// log returns the configured logger or slog.Default.
 func (s *RelayServer) log() *slog.Logger {
 	if s.Logger != nil {
 		return s.Logger

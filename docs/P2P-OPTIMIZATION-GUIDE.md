@@ -266,11 +266,11 @@ grep "falling back to relay" logs.txt
 # Connect to Redis
 redis-cli -u rediss://your-redis-url
 
-# List active protocol-v2 sessions without blocking Redis
-SCAN 0 MATCH wormzy:v2:sessions:* COUNT 100
+# List active protocol-v3 sessions without blocking Redis
+SCAN 0 MATCH wormzy:v3:sessions:* COUNT 100
 
-# Inspect a session by its opaque mbx2 identifier, not its pairing code
-GET wormzy:v2:sessions:<opaque-session-id>
+# Inspect a session by its opaque mbx3 identifier, not its pairing code
+GET wormzy:v3:sessions:<opaque-session-id>
 
 # Check DirectOutcome and DirectSummary fields
 ```

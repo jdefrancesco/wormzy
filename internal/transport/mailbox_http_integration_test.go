@@ -179,7 +179,7 @@ func TestMailboxHTTPServer_DrainRejectsNewClaims(t *testing.T) {
 
 	redisClient := redis.NewClient(&redis.Options{Addr: mini.Addr()})
 	defer redisClient.Close()
-	store := newSessionStore(redisClient, time.Minute, mailboxV2StorePrefix)
+	store := newSessionStore(redisClient, time.Minute, mailboxStorePrefix)
 	existingID := sessionStoreTestID(0x51)
 	if _, err := store.registerSender(ctx, existingID, sessionStoreTestCapability(t, 0x44)); err != nil {
 		t.Fatalf("register existing sender: %v", err)
@@ -244,8 +244,8 @@ func TestMailboxHTTPServer_EndToEnd(t *testing.T) {
 		t.Fatalf("sender claim retry = %q, %v; want %q", retryCode, err, code)
 	}
 	conflictingSender := newHTTPMailbox(ts.URL, "send", 2*time.Second)
-	if _, err := conflictingSender.Claim(ctx, requestedID); !errors.Is(err, errMailboxUnavailable) {
-		t.Fatalf("conflicting sender claim error = %v; want %v", err, errMailboxUnavailable)
+	if _, err := conflictingSender.Claim(ctx, requestedID); !errors.Is(err, errNameplateInUse) {
+		t.Fatalf("conflicting sender claim error = %v; want %v", err, errNameplateInUse)
 	}
 	if _, err := receiver.Claim(ctx, code); err != nil {
 		t.Fatalf("receiver claim: %v", err)
@@ -307,7 +307,7 @@ func TestMailboxHTTPServer_EndToEnd(t *testing.T) {
 	}
 
 	redisClient := redis.NewClient(&redis.Options{Addr: mini.Addr()})
-	val, err := redisClient.Get(ctx, mailboxV2StorePrefix+":sessions:"+code).Result()
+	val, err := redisClient.Get(ctx, mailboxStorePrefix+":sessions:"+code).Result()
 	if err != nil {
 		t.Fatalf("redis get session: %v", err)
 	}

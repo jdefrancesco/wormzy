@@ -23,7 +23,7 @@ const (
 var (
 	errInvalidTransferStats = errors.New("invalid transfer statistics")
 	pairingCodeTextPattern  = rendezvous.CodeTextPattern
-	mailboxIDTextPattern    = regexp.MustCompile(`mbx2-[A-Za-z0-9_-]{43}`)
+	mailboxIDTextPattern    = regexp.MustCompile(regexp.QuoteMeta(mailboxSessionIDPrefix) + `[A-Za-z0-9_-]{43}`)
 )
 
 // validateAndSanitizeTransferStats validates client-reported dimensions and

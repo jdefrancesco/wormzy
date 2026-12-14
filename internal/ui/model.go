@@ -1,3 +1,6 @@
+// Package ui renders the interactive Bubble Tea console for wormzy send and
+// recv. The transport layer reports through Reporter, which turns progress
+// into messages for Model; Model is a pure view of those messages.
 package ui
 
 import (
@@ -23,7 +26,12 @@ type Session struct {
 	ShowNetwork bool
 	ShowLogs    bool
 	AutoExit    bool
+	// CodeCopied is set once the pairing code is on the clipboard.
+	CodeCopied bool
 }
+
+// CodeCopiedMsg tells the UI the pairing code was copied to the clipboard.
+type CodeCopiedMsg struct{}
 
 // DoneMsg notifies the UI that the transport run finished.
 type DoneMsg struct {
@@ -31,10 +39,12 @@ type DoneMsg struct {
 	Err    error
 }
 
+// logMsg carries one transport log line into the program.
 type logMsg struct {
 	text string
 }
 
+// stageMsg carries one transport stage transition into the program.
 type stageMsg struct {
 	stage  transport.Stage
 	state  transport.StageState
@@ -56,6 +66,8 @@ type Model struct {
 	result   *transport.Result
 }
 
+// step is one row of the progress checklist. Several transport stages may
+// map onto the same step (see NewModel).
 type step struct {
 	Title  string
 	Detail string
@@ -63,6 +75,7 @@ type step struct {
 	State  transport.StageState
 }
 
+// renderDetail returns the step's current detail line.
 func (st step) renderDetail() string {
 	return st.Detail
 }
@@ -90,10 +103,16 @@ func NewModel(session Session) Model {
 	}
 }
 
+// Init starts no commands; all input arrives from the transport Reporter.
 func (m Model) Init() tea.Cmd {
 	return nil
 }
 
+// Update applies a transport or terminal event. Only the last six log lines
+// are kept. A rendezvous detail of the form "code <code>" is how the
+// generated pairing code reaches the session panel. A finished run stays on
+// screen until the user quits, unless AutoExit is set or the run was
+// cancelled.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -119,6 +138,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.session.Code = strings.TrimSpace(strings.TrimPrefix(msg.detail, "code "))
 		}
 		m.progress = progressFromSteps(m.steps)
+	case CodeCopiedMsg:
+		m.session.CodeCopied = true
 	case DoneMsg:
 		m.done = true
 		if msg.Result != nil {
@@ -142,6 +163,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// View renders the panels top to bottom: header, session, the receive
+// hint while waiting, steps, progress, optional logs, then the outcome.
 func (m Model) View() string {
 	var b strings.Builder
 	panelWidth := uniformPanelWidth(m.width)
@@ -173,6 +196,8 @@ func (m Model) View() string {
 	return b.String()
 }
 
+// progressFromSteps estimates overall progress by weighting each step:
+// done 1.0, running 0.6, pending 0.1. Any error resets the bar to 0.
 func progressFromSteps(steps []step) float64 {
 	if len(steps) == 0 {
 		return 0
@@ -193,6 +218,8 @@ func progressFromSteps(steps []step) float64 {
 	return score / float64(len(steps))
 }
 
+// renderSession shows mode, file, destination, relay (if requested), and the
+// pairing code once known.
 func renderSession(s Session, width int) string {
 	rows := []string{
 		fmt.Sprintf("Mode   %s", highlightText.Render(s.Mode)),
@@ -205,13 +232,18 @@ func renderSession(s Session, width int) string {
 		rows = append(rows, fmt.Sprintf("Relay  %s", highlightText.Render(orDash(s.Relay))))
 	}
 	if s.Code != "" {
-		rows = append(rows, fmt.Sprintf("Code   %s", codeStyle.Render(s.Code)))
+		code := codeStyle.Render(s.Code)
+		if s.CodeCopied {
+			code += subtleStyle.Render("  (copied to clipboard)")
+		}
+		rows = append(rows, fmt.Sprintf("Code   %s", code))
 	} else if strings.EqualFold(s.Mode, "SEND") {
 		rows = append(rows, fmt.Sprintf("Code   %s", subtleStyle.Render("waiting for pairing code…")))
 	}
 	return renderPanel(boxStyle, width, strings.Join(rows, "\n"))
 }
 
+// renderSteps draws the checklist with a state icon per step.
 func renderSteps(steps []step, width int) string {
 	var lines []string
 	for _, st := range steps {
@@ -223,6 +255,7 @@ func renderSteps(steps []step, width int) string {
 	return renderPanel(boxStyle, width, strings.Join(lines, "\n"))
 }
 
+// renderLogs draws the recent log lines, or nothing when there are none.
 func renderLogs(logs []string, width int) string {
 	if len(logs) == 0 {
 		return ""
@@ -230,6 +263,7 @@ func renderLogs(logs []string, width int) string {
 	return renderPanel(boxStyle, width, "Logs\n"+subtleStyle.Render(strings.Join(logs, "\n")))
 }
 
+// renderIssuePanel shows the failure and any matching troubleshooting tips.
 func renderIssuePanel(err error, showLogs bool, width int) string {
 	lines := []string{
 		issueTitleStyle.Render("Something went wrong"),
@@ -247,6 +281,8 @@ func renderIssuePanel(err error, showLogs bool, width int) string {
 	return renderPanel(issueBoxStyle, width, strings.Join(lines, "\n"))
 }
 
+// renderSuccessPanel summarizes a completed transfer, including the BLAKE3
+// hash the user can compare with the peer.
 func renderSuccessPanel(res *transport.Result, width int) string {
 	if res == nil {
 		return ""
@@ -270,6 +306,8 @@ func renderSuccessPanel(res *transport.Result, width int) string {
 	return renderPanel(successBoxStyle, width, strings.Join(lines, "\n"))
 }
 
+// renderReceivePanel tells a waiting receiver where the file will land and
+// what happens next.
 func renderReceivePanel(s Session, width int) string {
 	if !strings.EqualFold(s.Mode, "RECV") {
 		return ""
@@ -291,6 +329,8 @@ func renderReceivePanel(s Session, width int) string {
 	return renderPanel(bubblegumBoxStyle, width, strings.Join(lines, "\n"))
 }
 
+// suggestionsForError matches common network failures by message text and
+// returns next steps, falling back to pointing the user at the logs.
 func suggestionsForError(err error, showLogs bool) []string {
 	msg := strings.ToLower(err.Error())
 	switch {
@@ -320,6 +360,7 @@ func suggestionsForError(err error, showLogs bool) []string {
 	}
 }
 
+// renderFooter shows the quit hint appropriate to the current state.
 func renderFooter(done bool, err error) string {
 	switch {
 	case err != nil:
@@ -331,6 +372,7 @@ func renderFooter(done bool, err error) string {
 	}
 }
 
+// renderProgress draws a fixed 40-cell bar for p, clamped to [0, 1].
 func renderProgress(p float64, width int) string {
 	if p < 0 {
 		p = 0
@@ -349,6 +391,8 @@ func renderProgress(p float64, width int) string {
 
 const defaultPanelWidth = 76
 
+// uniformPanelWidth picks one width for every panel so their borders line
+// up: defaultPanelWidth, shrunk to fit narrow terminals.
 func uniformPanelWidth(terminalWidth int) int {
 	if terminalWidth <= 0 {
 		return defaultPanelWidth
@@ -363,6 +407,8 @@ func uniformPanelWidth(terminalWidth int) int {
 	return defaultPanelWidth
 }
 
+// renderPanel renders content in style at an outer width of width, since
+// lipgloss widths exclude the border and padding.
 func renderPanel(style lipgloss.Style, width int, content string) string {
 	contentWidth := width - style.GetHorizontalFrameSize()
 	if contentWidth < 1 {
@@ -371,6 +417,7 @@ func renderPanel(style lipgloss.Style, width int, content string) string {
 	return style.Width(contentWidth).Render(content)
 }
 
+// stepIcon returns the colored marker for a step state.
 func stepIcon(state transport.StageState) string {
 	switch state {
 	case transport.StageStateDone:
@@ -384,6 +431,7 @@ func stepIcon(state transport.StageState) string {
 	}
 }
 
+// formatSize renders n using binary (KiB, MiB, ...) units.
 func formatSize(n int64) string {
 	const unit = 1024
 	if n < unit {
@@ -397,10 +445,12 @@ func formatSize(n int64) string {
 	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
+// renderHeader returns the console title.
 func renderHeader() string {
 	return headerStyle.Render("WORMZY • user console")
 }
 
+// orDash substitutes an em dash for an empty value.
 func orDash(s string) string {
 	if s == "" {
 		return "—"

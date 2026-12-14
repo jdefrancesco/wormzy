@@ -1,9 +1,13 @@
+// Package rendezvous defines the peer metadata exchanged during pairing
+// (SelfInfo, Candidate) and the pairing-code format: generation, validation,
+// and redaction. It also contains Server, the original line-delimited JSON
+// TCP rendezvous used by cmd/rendezvous; current clients pair through the
+// HTTP mailbox in internal/transport instead.
 package rendezvous
 
 import (
 	"bufio"
 	"context"
-	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -11,7 +15,6 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -28,22 +31,12 @@ const (
 	msgErr   = "err"
 	msgPAKE1 = "pake1"
 	msgPAKE2 = "pake2"
-
-	// generatedCodeAlphabet omits 0, 1, i, l, o, and u so codes remain clear
-	// even when the user's terminal font does not distinguish similar glyphs.
-	// Six uniform base-30 symbols provide about 29.4 bits of entropy.
-	generatedCodeAlphabet       = "23456789abcdefghjkmnpqrstvwxyz"
-	generatedCodeAlphabetSize   = len(generatedCodeAlphabet)
-	generatedCodeRejectionLimit = 256 - (256 % generatedCodeAlphabetSize)
-	generatedCodeSymbols        = 6
-	generatedCodeMaxRandomDraws = generatedCodeSymbols * 16
-	generatedCodeGroupSize      = 3
-	generatedCodeFinalGroupSize = generatedCodeSymbols - generatedCodeGroupSize
-	generatedCodeFormat         = "xxx-xxx"
 )
 
 // Server implements the rendezvous relay responsible for pairing senders and
 // receivers, forwarding PAKE payloads, and ultimately swapping peer metadata.
+// Peers are grouped into buckets by pairing code; each connection speaks one
+// JSON message per line: hello, then self, then PAKE messages.
 type Server struct {
 	Addr          string
 	TLSCertFile   string
@@ -55,6 +48,8 @@ type Server struct {
 	buckets map[string]*waiting
 }
 
+// waiting is the bucket for one pairing code: at most one sender and one
+// receiver connection, plus the metadata each has published.
 type waiting struct {
 	mu       sync.RWMutex
 	sendConn net.Conn
@@ -69,7 +64,9 @@ type Hello struct {
 	Code string `json:"code"`
 }
 
-// SelfInfo carries the addresses a peer is willing to advertise.
+// Candidate is one UDP address a peer can be reached at. Type is the
+// discovery source (for example "reflexive", "local", "upnp", or "relay").
+// Higher Priority is preferred.
 type Candidate struct {
 	Type     string `json:"type"`
 	Proto    string `json:"proto"`
@@ -77,6 +74,10 @@ type Candidate struct {
 	Priority int    `json:"priority"`
 }
 
+// SelfInfo carries the addresses a peer is willing to advertise. Public is
+// the STUN-reflexive address, Local the LAN address, and Features lists
+// protocol capabilities the peer supports, so both sides can negotiate
+// optional behavior.
 type SelfInfo struct {
 	Public     string      `json:"public"`
 	Local      string      `json:"local"`
@@ -84,6 +85,7 @@ type SelfInfo struct {
 	Features   []string    `json:"features,omitempty"`
 }
 
+// message is the line-delimited JSON envelope used on the TCP protocol.
 type message struct {
 	Type string          `json:"type"`
 	Body json.RawMessage `json:"body,omitempty"`
@@ -158,6 +160,7 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	}
 }
 
+// handleConn reads the client's hello and dispatches by role.
 func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
 
@@ -192,6 +195,9 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	}
 }
 
+// handlePeer claims a role in the code's bucket (generating a code for a
+// sender that sent none), echoes the code, stores the peer's self info, and
+// then forwards PAKE messages.
 func (s *Server) handlePeer(ctx context.Context, conn net.Conn, reader *bufio.Reader, code string, isSender bool) {
 	if isSender && code == "" {
 		var err error
@@ -238,6 +244,9 @@ func (s *Server) handlePeer(ctx context.Context, conn net.Conn, reader *bufio.Re
 	s.relayPAKE(code, w, conn, reader)
 }
 
+// relayPAKE forwards pake1/pake2 messages to the other peer, polling until
+// that peer connects. The server only copies the opaque PAKE messages. After
+// pake2 is forwarded it swaps metadata via tryPair.
 func (s *Server) relayPAKE(code string, bucket *waiting, conn net.Conn, reader *bufio.Reader) {
 	for {
 		msg, err := readMsg(reader)
@@ -269,6 +278,8 @@ func (s *Server) relayPAKE(code string, bucket *waiting, conn net.Conn, reader *
 	}
 }
 
+// tryPair sends each peer the other's self info once both are present, then
+// retires the bucket and closes both connections.
 func (s *Server) tryPair(code string, bucket *waiting) {
 	sendConn, sendInfo, recvConn, recvInfo, ok := bucket.snapshot()
 	if !ok {
@@ -291,6 +302,7 @@ func (s *Server) tryPair(code string, bucket *waiting) {
 	bucket.clear()
 }
 
+// bucket returns the waiting entry for code, creating it on first use.
 func (s *Server) bucket(code string) *waiting {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -310,9 +322,10 @@ func (s *Server) generateCode() (string, error) {
 	if s.CodeGenerator != nil {
 		return s.CodeGenerator(), nil
 	}
-	return defaultCode()
+	return GenerateCode()
 }
 
+// log returns the configured logger or slog.Default.
 func (s *Server) log() *slog.Logger {
 	if s.Logger != nil {
 		return s.Logger
@@ -320,74 +333,7 @@ func (s *Server) log() *slog.Logger {
 	return slog.Default()
 }
 
-// defaultCode generates one canonical pairing code from the system RNG.
-func defaultCode() (string, error) {
-	return generateCodeFrom(rand.Reader)
-}
-
-// GenerateCode returns a cryptographically random canonical pairing code.
-func GenerateCode() (string, error) {
-	return defaultCode()
-}
-
-// CodeTextPattern matches a whole grouped Wormzy pairing code embedded in free
-// text for redaction. Word boundaries prevent the short pattern from matching
-// fragments of longer diagnostic tokens.
-var CodeTextPattern = regexp.MustCompile(fmt.Sprintf(`(?i)\b[2-9a-hj-km-np-tv-z]{%d}-[2-9a-hj-km-np-tv-z]{%d}\b`,
-	generatedCodeGroupSize, generatedCodeFinalGroupSize))
-
-// invalidPairingCodeFormatError explains the current format and its
-// mixed-version upgrade requirement.
-func invalidPairingCodeFormatError() error {
-	return fmt.Errorf("pairing code must use the %s format; update both Wormzy clients if the sender shows a different format", generatedCodeFormat)
-}
-
-// NormalizeCode validates a Wormzy pairing code and returns its canonical
-// lowercase, grouped representation. It requires the grouping hyphen and
-// rejects non-ASCII or visually ambiguous symbols the generator never emits.
-func NormalizeCode(code string) (string, error) {
-	grouped := []rune(strings.TrimSpace(code))
-	if len(grouped) != generatedCodeSymbols+1 || grouped[generatedCodeGroupSize] != '-' {
-		return "", invalidPairingCodeFormatError()
-	}
-	symbols := append(grouped[:generatedCodeGroupSize:generatedCodeGroupSize], grouped[generatedCodeGroupSize+1:]...)
-	for index, symbol := range symbols {
-		if symbol >= 'A' && symbol <= 'Z' {
-			symbol += 'a' - 'A'
-		}
-		if symbol > 0x7f {
-			return "", fmt.Errorf("pairing code contains non-ASCII character %q", symbol)
-		}
-		if !strings.ContainsRune(generatedCodeAlphabet, symbol) {
-			return "", fmt.Errorf("pairing code contains invalid character %q", symbol)
-		}
-		symbols[index] = symbol
-	}
-	return string(symbols[:generatedCodeGroupSize]) + "-" + string(symbols[generatedCodeGroupSize:]), nil
-}
-
-// generateCodeFrom uses bounded rejection sampling to produce six uniform
-// base-30 symbols without modulo bias.
-func generateCodeFrom(random io.Reader) (string, error) {
-	encoded := make([]byte, 0, generatedCodeSymbols)
-	draw := []byte{0}
-	for attempts := 0; len(encoded) < generatedCodeSymbols && attempts < generatedCodeMaxRandomDraws; attempts++ {
-		if _, err := io.ReadFull(random, draw); err != nil {
-			return "", fmt.Errorf("read pairing-code randomness: %w", err)
-		}
-		value := int(draw[0])
-		if value >= generatedCodeRejectionLimit {
-			continue
-		}
-		encoded = append(encoded, generatedCodeAlphabet[value%generatedCodeAlphabetSize])
-	}
-	if len(encoded) != generatedCodeSymbols {
-		return "", errors.New("pairing-code random source did not yield usable values")
-	}
-	grouped := string(encoded[:generatedCodeGroupSize]) + "-" + string(encoded[generatedCodeGroupSize:])
-	return NormalizeCode(grouped)
-}
-
+// expectSelf reads the next message and requires it to be self info.
 func expectSelf(r *bufio.Reader) (*SelfInfo, error) {
 	msg, err := readMsg(r)
 	if err != nil {
@@ -403,6 +349,7 @@ func expectSelf(r *bufio.Reader) (*SelfInfo, error) {
 	return &info, nil
 }
 
+// readMsg reads one newline-terminated JSON envelope.
 func readMsg(r *bufio.Reader) (message, error) {
 	line, err := r.ReadString('\n')
 	if err != nil {
@@ -413,6 +360,7 @@ func readMsg(r *bufio.Reader) (message, error) {
 	return msg, json.Unmarshal([]byte(line), &msg)
 }
 
+// writeMsg JSON-encodes body and writes it as a typ envelope.
 func writeMsg(w io.Writer, typ string, body any) error {
 	payload, err := json.Marshal(body)
 	if err != nil {
@@ -421,6 +369,7 @@ func writeMsg(w io.Writer, typ string, body any) error {
 	return writeRaw(w, typ, payload)
 }
 
+// writeRaw writes an envelope around an already-encoded body.
 func writeRaw(w io.Writer, typ string, raw json.RawMessage) error {
 	env := message{Type: typ, Body: raw}
 	b, err := json.Marshal(env)
@@ -431,10 +380,13 @@ func writeRaw(w io.Writer, typ string, raw json.RawMessage) error {
 	return err
 }
 
+// writeErr sends an err envelope; write failures are ignored because the
+// connection is about to close.
 func writeErr(w io.Writer, msg string) {
 	_ = writeMsg(w, msgErr, map[string]string{"error": msg})
 }
 
+// setSender claims the sender slot, failing if it is already taken.
 func (w *waiting) setSender(conn net.Conn) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -445,6 +397,7 @@ func (w *waiting) setSender(conn net.Conn) error {
 	return nil
 }
 
+// setReceiver claims the receiver slot, failing if it is already taken.
 func (w *waiting) setReceiver(conn net.Conn) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -455,18 +408,22 @@ func (w *waiting) setReceiver(conn net.Conn) error {
 	return nil
 }
 
+// setSenderInfo records the sender's published metadata.
 func (w *waiting) setSenderInfo(info *SelfInfo) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.sendInfo = info
 }
 
+// setReceiverInfo records the receiver's published metadata.
 func (w *waiting) setReceiverInfo(info *SelfInfo) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.recvInfo = info
 }
 
+// otherConn returns the opposite peer's connection, or nil if it has not
+// connected or conn is not part of this bucket.
 func (w *waiting) otherConn(conn net.Conn) net.Conn {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
@@ -479,12 +436,14 @@ func (w *waiting) otherConn(conn net.Conn) net.Conn {
 	return nil
 }
 
+// isClosed reports whether the bucket has been cleared by tryPair.
 func (w *waiting) isClosed() bool {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 	return w.sendConn == nil && w.recvConn == nil
 }
 
+// clear drops all connections and metadata after pairing.
 func (w *waiting) clear() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -494,6 +453,8 @@ func (w *waiting) clear() {
 	w.recvInfo = nil
 }
 
+// snapshot returns both peers' connections and metadata, with ok false
+// until all four are present.
 func (w *waiting) snapshot() (net.Conn, *SelfInfo, net.Conn, *SelfInfo, bool) {
 	w.mu.RLock()
 	defer w.mu.RUnlock()

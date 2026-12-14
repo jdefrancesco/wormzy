@@ -46,32 +46,44 @@ var (
 	}
 )
 
+// upnpLocalInterface is a private IPv4 interface SSDP searches go out on.
 type upnpLocalInterface struct {
 	ip     net.IP
 	subnet *net.IPNet
 }
 
+// upnpDiscoveryResponse is one SSDP answer: the advertised description URL,
+// the IP that actually sent the datagram, and the interface it arrived on.
+// Later HTTP requests are pinned to responder.
 type upnpDiscoveryResponse struct {
 	location  *url.URL
 	responder net.IP
 	local     upnpLocalInterface
 }
 
+// upnpInterfaceSearchResult collects the SSDP answers from one interface.
 type upnpInterfaceSearchResult struct {
 	responses []upnpDiscoveryResponse
 	err       error
 }
 
+// upnpMapperDiscoveryResult is the outcome of fetching and parsing one
+// device description.
 type upnpMapperDiscoveryResult struct {
 	mappers []discoveredUPnPPortMapper
 	err     error
 }
 
+// upnpLimitedReadCloser reads through a size limit but closes the original
+// body.
 type upnpLimitedReadCloser struct {
 	io.Reader
 	io.Closer
 }
 
+// upnpRestrictedRoundTripper only lets HTTP requests reach the device that
+// answered SSDP, on the same private subnet. A hostile device description
+// cannot redirect description or SOAP traffic to another host (SSRF).
 type upnpRestrictedRoundTripper struct {
 	base      *http.Transport
 	responder net.IP
@@ -518,6 +530,8 @@ func (transport *upnpRestrictedRoundTripper) RoundTrip(req *http.Request) (*http
 		response.Body.Close()
 		return nil, errors.New("UPnP HTTP response exceeds size limit")
 	}
+	// Replace the device's free-form reason phrase with the canonical one so
+	// untrusted text never reaches errors or logs.
 	response.Status = strconv.Itoa(response.StatusCode) + " " + http.StatusText(response.StatusCode)
 	response.Body = &upnpLimitedReadCloser{
 		Reader: io.LimitReader(response.Body, maxUPnPHTTPResponseSize+1),

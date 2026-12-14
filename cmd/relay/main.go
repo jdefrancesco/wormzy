@@ -1,3 +1,7 @@
+// Command relay runs the Wormzy QUIC relay, the last-resort path when two
+// peers cannot connect directly. It pairs clients by PAKE-derived session ID
+// and forwards their already-encrypted streams. Redis is optional and only
+// used to publish operator telemetry.
 package main
 
 import (
@@ -14,6 +18,8 @@ import (
 	"github.com/jdefrancesco/wormzy/internal/transport"
 )
 
+// main runs the relay until SIGINT or SIGTERM. Telemetry may be nil; its
+// methods are nil-safe, so the relay runs the same with or without Redis.
 func main() {
 	listen := flag.String("listen", ":3478", "UDP listen address for the QUIC relay")
 	redisURL := flag.String("redis", defaultTelemetryRedisURL(), "redis URL for operator telemetry and controls")
@@ -60,6 +66,8 @@ func main() {
 	}
 }
 
+// defaultTelemetryRedisURL returns the first set of WORMZY_RELAY_REDIS,
+// WORMZY_METRICS_REDIS, or WORMZY_MAILBOX_REDIS, or "" to disable telemetry.
 func defaultTelemetryRedisURL() string {
 	for _, name := range []string{"WORMZY_RELAY_REDIS", "WORMZY_METRICS_REDIS", "WORMZY_MAILBOX_REDIS"} {
 		if value := os.Getenv(name); value != "" {

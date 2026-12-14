@@ -25,12 +25,19 @@ const (
 	maxSelfFeatureLength            = 64
 )
 
+// selfSnapshotAuthMessage vouches for the metadata a peer published to the
+// mailbox before PAKE completed. Digest is the SHA-256 of the canonical
+// snapshot and MAC binds it to role and code under the PAKE key, so the
+// mailbox cannot swap candidates after the fact.
 type selfSnapshotAuthMessage struct {
 	Role   string `json:"role"`
 	Digest string `json:"digest"`
 	MAC    string `json:"mac"`
 }
 
+// canonicalSelfInfo is the fixed-field, sorted form of SelfInfo that both
+// peers hash. Canonicalizing first keeps the digest independent of JSON
+// field order and candidate ordering.
 type canonicalSelfInfo struct {
 	Public     string                 `json:"public"`
 	Local      string                 `json:"local"`
@@ -122,7 +129,9 @@ func verifySelfSnapshotAuthMessage(
 	}, psk))
 	gotMAC, err := hex.DecodeString(message.MAC)
 	if err != nil || len(gotMAC) != sha256.Size || !hmac.Equal(gotMAC, wantMAC) {
-		return errors.New("peer metadata snapshot authentication failed")
+		// This is the first check keyed by the PAKE output, so a wrong or
+		// guessed code surfaces here.
+		return fmt.Errorf("%w: peer metadata snapshot authentication failed", errCodeMismatch)
 	}
 	return nil
 }

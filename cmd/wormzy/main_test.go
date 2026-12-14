@@ -208,15 +208,12 @@ func TestParseCLI_SendProvidedCode(t *testing.T) {
 	}
 }
 
-// TestValidateArgs_SendPath verifies that send inputs fail before transfer setup when they are not files.
+// TestValidateArgs_SendPath verifies files and folders are accepted and
+// anything else fails before transfer setup.
 func TestValidateArgs_SendPath(t *testing.T) {
-	t.Run("directory requires archiving", func(t *testing.T) {
-		err := validateArgs("send", t.TempDir())
-		if err == nil {
-			t.Fatal("validateArgs accepted a directory")
-		}
-		if !strings.Contains(err.Error(), "directory") || !strings.Contains(err.Error(), "archive or compress") {
-			t.Fatalf("directory error = %q; want archive or compression guidance", err)
+	t.Run("folder is accepted", func(t *testing.T) {
+		if err := validateArgs("send", t.TempDir()); err != nil {
+			t.Fatalf("validateArgs rejected a folder: %v", err)
 		}
 	})
 

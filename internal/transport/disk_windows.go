@@ -4,6 +4,8 @@ package transport
 
 import "syscall"
 
+// diskFreeBytes reports the bytes available to the calling user at path,
+// which honors per-user disk quotas.
 func diskFreeBytes(path string) (uint64, error) {
 	ptr, err := syscall.UTF16PtrFromString(path)
 	if err != nil {
